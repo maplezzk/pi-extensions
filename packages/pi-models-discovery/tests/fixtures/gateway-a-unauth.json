@@ -1,0 +1,21 @@
+{
+  "request": {
+    "method": "GET",
+    "url": "https://gateway-a.example.test/v1/models",
+    "headers": {}
+  },
+  "response": {
+    "status": 401,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "error": {
+        "code": null,
+        "message": "no API key was sent: send a gateway key as Authorization: Bearer <key> (or x-api-key)",
+        "param": null,
+        "type": "authentication_error"
+      }
+    }
+  }
+}

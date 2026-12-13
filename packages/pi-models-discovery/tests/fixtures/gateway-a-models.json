@@ -1,0 +1,166 @@
+{
+  "request": {
+    "method": "GET",
+    "url": "https://gateway-a.example.test/v1/models",
+    "headers": {
+      "Authorization": "Bearer <REDACTED>"
+    }
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "application/json"
+    },
+    "body": {
+      "object": "list",
+      "data": [
+        {
+          "context_length": 160000,
+          "context_window": 160000,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Big Pickle",
+          "id": "opencode-zen/big-pickle",
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 200000,
+          "context_window": 200000,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "MiMo-V2.6-Flash Free",
+          "id": "opencode-zen/mimo-v2.6-flash-free",
+          "modalities": {
+            "input": [
+              "text",
+              "image",
+              "audio",
+              "video"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 200000,
+          "context_window": 200000,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "DeepSeek V4.1 Flash Free",
+          "id": "opencode-zen/deepseek-v4.1-flash-free",
+          "modalities": {
+            "input": [
+              "text",
+              "image"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [
+            "low",
+            "high",
+            "max"
+          ],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [
+            {
+              "effort": "low"
+            },
+            {
+              "effort": "high"
+            },
+            {
+              "effort": "max"
+            }
+          ],
+          "tool_call": true,
+          "type": "model"
+        },
+        {
+          "context_length": 262144,
+          "context_window": 262144,
+          "created": 0,
+          "created_at": "2025-01-01T00:00:00Z",
+          "display_name": "Iceman Free",
+          "id": "opencode-zen/iceman-free",
+          "modalities": {
+            "input": [
+              "text"
+            ],
+            "output": [
+              "text"
+            ]
+          },
+          "object": "model",
+          "owned_by": "opencode-zen",
+          "pricing": {
+            "completion": "0",
+            "prompt": "0"
+          },
+          "reasoning": true,
+          "reasoning_levels": [],
+          "supported_parameters": [
+            "tools",
+            "tool_choice",
+            "reasoning"
+          ],
+          "supported_reasoning_levels": [],
+          "tool_call": true,
+          "type": "model"
+        }
+      ]
+    }
+  }
+}

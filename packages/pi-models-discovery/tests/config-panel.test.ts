@@ -160,3 +160,94 @@ test("未设置的文本字段显示为「未设置」而不是空白", () => {
 	assert.equal(name?.currentValue, i18n.t("panelValueUnset"));
 	assert.equal(apiKey?.currentValue, i18n.t("panelValueUnset"));
 });
+
+test("api 选择子菜单支持上下选择与 Esc 取消", () => {
+	initTheme("dark");
+	const row = buildProviderItems(customProvider()).find((item) => item.id === PROVIDER_FIELD.api)!;
+	let selected: string | undefined = "initial";
+	const submenu = row.submenu!(row.currentValue, (value) => { selected = value; });
+	assert.ok(submenu.render(80).length > 0);
+	submenu.invalidate?.();
+	submenu.handleInput!("\u001B");
+	assert.equal(selected, undefined);
+
+	const submenu2 = row.submenu!(row.currentValue, (value) => { selected = value; });
+	submenu2.handleInput!("\u001B[B");
+	submenu2.handleInput!("\r");
+	assert.equal(selected, "openai-responses");
+});
+
+test("文本子菜单支持 Esc 取消与 invalidate", () => {
+	initTheme("dark");
+	const row = buildProviderItems(customProvider()).find((item) => item.id === PROVIDER_FIELD.name)!;
+	let submitted: string | undefined = "initial";
+	const submenu = row.submenu!(row.currentValue, (value) => { submitted = value; });
+	assert.ok(submenu.render(80).length > 0);
+	submenu.invalidate?.();
+	submenu.handleInput!("\u001B");
+	assert.equal(submitted, undefined);
+});
+
+test("openDiscoveryPanel 覆盖添加 provider 校验失败、取消、成功以及删除取消路径", async () => {
+	initTheme("dark");
+	const { openDiscoveryPanel } = await import("../src/config-panel.ts");
+	const { createScriptedUi, down, ENTER } = await import("./panel-driver.ts");
+
+	let providers: PanelProvider[] = [customProvider()];
+	const added: PanelProvider[] = [];
+	const errors: string[] = [];
+
+	// 1. Add with invalid id -> Add with duplicate id -> Add with invalid url -> Add cancel at select -> Add success -> Remove cancel -> Esc.
+	const inputQueue: Array<string | undefined> = [
+		"-bad-id",
+		"llm-proxy",
+		"good-1", "ftp://bad",
+		"good-2", "https://ok.example.test/v1",
+		"good-3", "https://ok.example.test/v1", "sk-3", "Good Three",
+	];
+	let inputIdx = 0;
+	const selectQueue: Array<string | undefined> = [undefined, "openai-completions"];
+	let selectIdx = 0;
+
+	const ui = createScriptedUi([
+		[...down(1), ENTER], // invalid id
+		[...down(1), ENTER], // duplicate id
+		[...down(1), ENTER], // invalid url
+		[...down(1), ENTER], // cancel at api select
+		[...down(1), ENTER], // valid add
+		[ENTER],             // enter llm-proxy
+		[...down(7), ENTER], // remove -> confirm=false -> reopens provider panel
+		["\u001B"],          // back to root
+		["\u001B"],          // close panel
+	]);
+
+	await openDiscoveryPanel({
+		hasUI: true,
+		ui: {
+			custom: ui.custom,
+			input: async () => inputQueue[inputIdx++],
+			select: async () => selectQueue[selectIdx++],
+			confirm: async () => false,
+			notify: (msg: string, level?: string) => {
+				if (level === "error") errors.push(msg);
+			},
+		},
+	} as unknown as Parameters<typeof openDiscoveryPanel>[0], {
+		getProviders: () => providers,
+		onProviderChange: () => {},
+		onProviderRemoved: (id) => { providers = providers.filter((p) => p.id !== id); },
+		onProviderAdd: (provider) => {
+			added.push(provider);
+			providers = [...providers, provider];
+		},
+		actions: {
+			rediscover: async () => {},
+			remove: async () => false,
+		},
+	});
+
+	assert.equal(errors.length, 3, "invalid id, duplicate id, and invalid url should notify errors");
+	assert.equal(added.length, 1);
+	assert.equal(added[0].id, "good-3");
+	assert.equal(added[0].name, "Good Three");
+});

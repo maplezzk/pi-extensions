@@ -4,8 +4,8 @@
     "en-US": "Interactively manage model-discovery providers (add/remove/rediscover); changes are written to models.json and take effect immediately"
   },
   "refreshDescription": {
-    "zh-CN": "强制重新拉取所有模型发现 provider 的模型列表并更新本地缓存（启动时默认走缓存，不请求网络）",
-    "en-US": "Force rediscovery of all model-discovery providers and update the local cache (startup uses the cache and performs no network requests by default)"
+    "zh-CN": "强制重新拉取所有模型发现 provider 的模型列表并更新 Pi 模型缓存（models-store.json）",
+    "en-US": "Force rediscovery of all model-discovery providers and update Pi's model store (models-store.json)"
   },
   "refreshEmpty": {
     "zh-CN": "models.json 中没有标记 discoverModels 的 provider，可用 /config:model-discovery 添加",
@@ -60,24 +60,16 @@
     "en-US": "Missing {field}; cannot register model discovery"
   },
   "discoveryFailed": {
-    "zh-CN": "{id}: 模型发现失败（{reason}），该 provider 暂用 models.json 手写 models 或无可用模型",
-    "en-US": "{id}: model discovery failed ({reason}); falling back to handwritten models in models.json, or no models available"
+    "zh-CN": "{id}: 模型发现失败（{reason}），将保留已存储的模型、models.json 手写 models 或暂不可用",
+    "en-US": "{id}: model discovery failed ({reason}); keeping stored models, handwritten models in models.json, or no models available"
+  },
+  "refreshSkipped": {
+    "zh-CN": "本次在线刷新未完成（已被跳过或被更新的刷新取代）",
+    "en-US": "Online refresh did not complete (skipped or superseded by a newer refresh)"
   },
   "discoveredInfo": {
     "zh-CN": "{id}: 发现 {count} 个模型（{models}）",
     "en-US": "{id}: discovered {count} models ({models})"
-  },
-  "offlineNoCache": {
-    "zh-CN": "尚无已发现的模型（上次发现失败），离线初始化跳过",
-    "en-US": "No discovered models yet (last discovery failed); skipping offline initialization"
-  },
-  "cacheReadFailed": {
-    "zh-CN": "模型缓存读取失败（已忽略，将重新发现）：{reason}",
-    "en-US": "Failed to read the model cache (ignored; will rediscover): {reason}"
-  },
-  "cacheWriteFailed": {
-    "zh-CN": "模型缓存写入失败：{reason}",
-    "en-US": "Failed to write the model cache: {reason}"
   },
   "add": {
     "zh-CN": "➕ 添加 provider",
@@ -144,8 +136,8 @@
     "en-US": "Wrote models.json (backup: {backup})"
   },
   "discovered": {
-    "zh-CN": "{id}: 已发现并注册 {count} 个模型，/model 中即可选用",
-    "en-US": "{id}: discovered and registered {count} models; they are available in /model"
+    "zh-CN": "{id}: 已发现并注册 {count} 个模型（配置鉴权后可在 /model 中选用）",
+    "en-US": "{id}: discovered and registered {count} models (selectable in /model once auth is configured)"
   },
   "firstFailed": {
     "zh-CN": "{id}: 配置已保存，但首次发现失败；服务恢复后可在 /config:model-discovery 中重新发现",
@@ -256,8 +248,8 @@
     "en-US": "Rediscover models now"
   },
   "panelDescRediscover": {
-    "zh-CN": "立刻请求 {baseUrl}/models 刷新模型列表并更新缓存。",
-    "en-US": "Requests {baseUrl}/models now, refreshes the model list and updates the cache."
+    "zh-CN": "立刻请求模型列表并更新 Pi 模型缓存。",
+    "en-US": "Requests the model list now and updates Pi's model store."
   },
   "panelLabelRemove": {
     "zh-CN": "删除此 provider",
