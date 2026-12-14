@@ -20,6 +20,7 @@ import {
 	type CompositionAvailability,
 } from "./compose.ts";
 import { createComposeUiTool } from "./compose-tool.ts";
+import { createJudgeUiTool } from "./judge-tool.ts";
 import { openConfigPanel } from "./config-panel.ts";
 import { createRenderUiTool } from "./tool.ts";
 import { i18n } from "./i18n.ts";
@@ -128,6 +129,7 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
   if (coreSupports) {
     pi.registerTool(createComposeUiTool({ getConfig: () => config, getAvailability: availability }));
   }
+  pi.registerTool(createJudgeUiTool({ getConfig: () => config, getAvailability: availability }));
 
   pi.on("session_start", (_event, ctx) => {
     if (configError !== undefined) {

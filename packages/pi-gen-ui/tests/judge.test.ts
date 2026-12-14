@@ -1,0 +1,130 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { createJudgeUiTool } from "../src/judge-tool.ts";
+import { JUDGE_SATISFIED_THRESHOLD, judgeUi } from "../src/judge.ts";
+import { normalizeConfig } from "../src/config.ts";
+
+const spec = {
+  root: "root",
+  elements: {
+    root: { type: "Box", props: { flexDirection: "column" }, children: ["title", "status"] },
+    title: { type: "Heading", props: { text: "Deployments" }, children: [] },
+    status: { type: "KeyValue", props: { label: "Status", value: "ok" }, children: [] },
+  },
+} as never;
+
+const fakeDecisions = (options: { probabilities?: number[]; requests?: unknown[]; status?: number } = {}) =>
+  (async (input: string | URL | Request, init?: RequestInit) => {
+    options.requests?.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
+    if (options.status) return new Response("nope", { status: options.status });
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string; questions?: Record<string, unknown> };
+    const probabilities = options.probabilities ?? Object.keys(body.questions ?? {}).map(() => 0.9);
+    const answers = Object.fromEntries(
+      Object.keys(body.questions ?? {}).map((id, index) => [
+        id,
+        { type: "noul", noul: probabilities[index] ?? 0.9 },
+      ]),
+    );
+    return Response.json({
+      model: body.model,
+      answers,
+      usage: { input_tokens: 123 },
+    });
+  }) as unknown as typeof globalThis.fetch;
+
+test("judgeUi renders a spec to text and turns noul answers into verdicts", async () => {
+  const requests: unknown[] = [];
+  const outcome = await judgeUi({
+    spec,
+    requirements: ["has a title", "shows a status"],
+    apiKey: "k",
+    model: "pplx-decider-latest",
+    endpoint: "https://api.perplexity.ai/v1/decisions",
+    fetchImpl: fakeDecisions({ probabilities: [0.95, 0.4], requests }),
+  });
+  assert.equal(outcome.model, "pplx-decider-latest");
+  assert.equal(outcome.allSatisfied, false);
+  assert.equal(outcome.requirements[0]?.satisfied, true);
+  assert.equal(outcome.requirements[1]?.satisfied, false);
+  assert.equal(outcome.requirements[0]?.probability, 0.95);
+  assert.equal(outcome.inputTokens, 123);
+  const request = requests[0] as { body: { state: { ui: string }; questions: Record<string, { type: string }> } };
+  assert.match(request.body.state.ui, /Deployments/);
+  assert.match(request.body.state.ui, /Status: ok/);
+  assert.equal(request.body.questions.req_0?.type, "noul");
+  assert.ok(outcome.requirements[1]!.probability < JUDGE_SATISFIED_THRESHOLD);
+});
+
+test("judgeUi rejects missing requirements, artifact, or answers", async () => {
+  await assert.rejects(
+    () =>
+      judgeUi({
+        artifact: "x",
+        requirements: [],
+        apiKey: "k",
+        model: "m",
+        endpoint: "https://example.test/decisions",
+      }),
+    /No requirements/,
+  );
+  await assert.rejects(
+    () =>
+      judgeUi({
+        requirements: ["x"],
+        apiKey: "k",
+        model: "m",
+        endpoint: "https://example.test/decisions",
+      }),
+    /Provide either artifact text or a spec/,
+  );
+  await assert.rejects(
+    () =>
+      judgeUi({
+        artifact: "x",
+        requirements: ["x"],
+        apiKey: "k",
+        model: "m",
+        endpoint: "https://example.test/decisions",
+        fetchImpl: fakeDecisions({ status: 500 }),
+      }),
+    /Decision request failed \(HTTP 500\)/,
+  );
+});
+
+test("judge_ui tool uses the escalation model and shares the composition availability gate", async () => {
+  const config = normalizeConfig({
+    enabled: true,
+    composition: {
+      enabled: true,
+      provider: "typesafe",
+      model: "pplx-decider-flash-latest",
+      escalateModel: "pplx-decider-latest",
+      apiKeyEnv: "JUDGE_TEST_KEY",
+      endpoint: "https://api.perplexity.ai/v1/decisions",
+    },
+  });
+  const tool = createJudgeUiTool({
+    getConfig: () => config,
+    getAvailability: () => ({ available: true }),
+  });
+  process.env.JUDGE_TEST_KEY = "k";
+  const originalFetch = globalThis.fetch;
+  const requests: unknown[] = [];
+  globalThis.fetch = fakeDecisions({ probabilities: [0.8], requests }) as typeof globalThis.fetch;
+  try {
+    const result = await tool.execute(
+      "call-1",
+      { artifact: "Status: ok", requirements: ["shows a status"] },
+      undefined,
+      undefined,
+      {} as never,
+    );
+    assert.equal(result.details.allSatisfied, true);
+    assert.equal(result.details.model, "pplx-decider-latest");
+    const request = requests[0] as { body: { model: string } };
+    assert.equal(request.body.model, "pplx-decider-latest");
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete process.env.JUDGE_TEST_KEY;
+  }
+});

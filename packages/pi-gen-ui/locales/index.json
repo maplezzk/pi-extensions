@@ -330,5 +330,37 @@
   "composeEscalatedFrom": {
     "zh-CN": "（因空树从 {models} 升级）",
     "en-US": " (escalated from {models} after a hollow tree)"
+  },
+  "judgeToolDescription": {
+    "zh-CN": "用决策模型的是/否（noul）概率判断题给 UI 是否满足每条要求；共享 compose_ui 的传输和凭据。",
+    "en-US": "Score whether a UI satisfies each requirement with the decision model's noul probabilities; shares compose_ui's transport and credentials."
+  },
+  "judgeToolSnippet": {
+    "zh-CN": "用决策模型逐条判断 UI 是否满足要求。",
+    "en-US": "Judge a UI against requirements with decision-model probabilities."
+  },
+  "judgeGuideline": {
+    "zh-CN": "在 compose_ui 或 render_ui 之后，用具体、可观察的要求调用 judge_ui 检查结果；默认使用升级模型（若设置）。",
+    "en-US": "After compose_ui or render_ui, call judge_ui with concrete observable requirements to check the result; it defaults to the escalation model when set."
+  },
+  "judgeSummary": {
+    "zh-CN": "UI 判定（{model}）：{satisfied}/{total} 条要求满足。",
+    "en-US": "UI judgement ({model}): {satisfied}/{total} requirements satisfied."
+  },
+  "judgeNoRequirements": {
+    "zh-CN": "至少提供一条要求。",
+    "en-US": "Provide at least one requirement."
+  },
+  "judgeMissingInput": {
+    "zh-CN": "提供 artifact 文本或 spec 之一。",
+    "en-US": "Provide either artifact text or a spec."
+  },
+  "judgeUnsupportedProvider": {
+    "zh-CN": "judge_ui 仅支持 TypeSafe 直连传输（composition.provider=typesafe）。",
+    "en-US": "judge_ui requires the TypeSafe direct transport (composition.provider=typesafe)."
+  },
+  "judgeFailed": {
+    "zh-CN": "UI 判定失败：{error}",
+    "en-US": "UI judgement failed: {error}"
   }
 }
