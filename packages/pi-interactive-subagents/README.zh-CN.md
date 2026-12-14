@@ -8,9 +8,21 @@
 
 调用 `subagent()` 后**立即返回**，子 agent 在自己的终端分屏中运行。输入框上方的实时 widget 展示所有运行中的 agent 及其状态（`starting`、`active`、`waiting`、`stalled`、`running`）。子 agent 完成后，结果以异步通知形式**回流**到主会话，触发新一轮处理。完成提醒仅在模型正常停止后注入；用户手动终止或提供方异常不会触发。
 
-spawn 与 resume 会传入已解析的实际模式 `PI_SUBAGENT_INTERACTIVE=1|0`；子扩展必须使用该显式值，不能从 `PI_SUBAGENT_AUTO_EXIT` 猜测。收到 `pi-session-tools:squash-completed` 的成功 `next-user` 压缩事件时，只有自主子 agent（`0`）最多补偿一次延迟完成提醒。禁用提醒、人工接管、中断、新活动、过期 session/leaf 事件和已上报完成都会抑制提醒；`auto` 压缩和交互子 agent 不会收到此补偿。
+spawn 与 resume 会传入已解析的实际模式 `PI_SUBAGENT_INTERACTIVE=1|0`；子扩展必须使用该显式值，不能从 `PI_SUBAGENT_AUTO_EXIT` 猜测。未传 `agent`、也没有对应 agent 定义时，普通 `subagent({ name, task })` 调用默认按自主模式运行；交互模式需要显式 `interactive` 参数或用户驱动的 agent 角色。收到 `pi-session-tools:squash-completed` 的成功 `next-user` 压缩事件时，只有自主子 agent（`0`）最多补偿一次延迟完成提醒。禁用提醒、人工接管、中断、新活动、过期 session/leaf 事件和已上报完成都会抑制提醒；`auto` 压缩和交互子 agent 不会收到此补偿。
 
 由编排器启动的 agent 不出现在这个 widget 里：通过 `__pi_subagents` 桥并带上 `hiddenFromWidget: true` 启动的子 agent（目前是 `pi-dynamic-workflows` 的每个 `agent()`）会被排除，因为这些 agent 已由 Workflow 面板展示。隐藏只影响展示，子 agent 仍在运行集合中，监听、状态判定、中断和结果回流都照常工作。如果本次运行只有 workflow 子 agent，就完全不显示 Subagents widget。
+
+### 父端等待催办
+
+`waiting` 不会被判成 `stalled`（快照健康，只是模型停了、在等输入），所以“压缩后停在那里”无法靠 stalled/recovered 发现。父端对每个仍在 `waiting` 的 Pi 子 agent 单独计时，并按里程碑升级：30 秒写一次 `${sessionFile}.nudge` 催子 agent 上报结果或阻塞原因，60 秒再催一次（后写的替换前一个），90 秒向父会话排队一条 `subagent_waiting_blocked` 跟随消息（不打断正在进行的轮次）并把 widget 标成 `blocked`。子端只在自主模式、空闲、无排队消息、未上报完成、未被接管时，以 2 秒间隔轮询并消费该文件（`PI_SUBAGENT_NUDGE_INBOX_INTERVAL_MS` 可调），注入一条 `followUp` 用户消息后删除文件。活动 `sequence`/`phase` 变化或新的 `waitingSince` 会清零重新计时并清掉 `blocked` 标签；已完成、交互式、Claude 子进程和无 session 文件的子 agent 不参与。
+
+**显示和保护解耦。** 该监督是保护而不是展示：`status.enabled` 为 `false` 只关掉 widget 右侧状态标签和 `subagent_status` 的 stalled/recovered 播报，等待催办对自主子 agent 照常运行，关掉状态面板不会连带关掉 90 秒唤醒。
+
+**真人在 pane 里输入就由人接管。** 子端收到真实人工输入（`interactive`/`rpc`，扩展注入的压缩提示和父端催促不算）时，在活动快照里写入 `hasUserTakeover`；父端看到后立即退出该子 agent 的等待计时：不再写催促、不发 `subagent_waiting_blocked`、清掉尚未消费的 `.nudge` 文件，也不再显示 `blocked` 标签。扩展输入绝不能被当成人工接管。
+
+**压缩补偿提醒保留结论。** 成功的 `next-user` 压缩提醒会带上最后一次正常 stop 的 assistant 文本，让压缩后的子 agent 确认结果而不是重跑任务：12,000 字以内全文内联（事故现场的回答是 8851 字，截断到前 2000 字等于丢掉大半结论）；超过就缩为约 2000 字节选，完整原文写到子会话旁的 `${sessionFile}.last-normal-text.md`，供子 agent 用 `read` 工具按需读取。该文件每次写入覆盖、在 `session_start`/`session_shutdown` 时删除；提醒本身从不写 `.exit`、也不会替子 agent 上报完成。
+
+这条排除留了一个已知缺口：交互式子 agent（`planner`、`interactive: true`，或 `auto-exit` 不为 `true` 的角色）既收不到压缩补偿提醒，也不在等待催办范围内，压缩后安静停住时只能靠用户自己去看它的 pane。端到端受保护的只有裸 spawn 和自主角色。
 
 ```typescript
 subagent({ name: "Scout: Auth", agent: "scout", task: "分析 auth 模块" });
