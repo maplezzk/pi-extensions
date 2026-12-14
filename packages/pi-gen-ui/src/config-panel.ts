@@ -54,6 +54,7 @@ export const PANEL_FIELD = {
 	compositionEnabled: "composition.enabled",
 	provider: "composition.provider",
 	model: "composition.model",
+	escalateModel: "composition.escalateModel",
 	apiKeyEnv: "composition.apiKeyEnv",
 	endpoint: "composition.endpoint",
 	timeoutMs: "composition.timeoutMs",
@@ -161,6 +162,11 @@ function modelOptions(models: readonly ModelRef[]): PanelOption[] {
 	return options;
 }
 
+/** Candidate list for the escalation model: an explicit off entry first. */
+function escalateModelOptions(models: readonly ModelRef[]): PanelOption[] {
+	return [{ label: i18n.t("configEscalateOff"), value: "" }, ...modelOptions(models).slice(1)];
+}
+
 /** Display label for a stored value; an unlisted value is shown as-is. */
 export function optionLabelForValue(options: readonly PanelOption[], value: string): string {
 	return options.find((option) => option.value === value)?.label ?? value;
@@ -203,6 +209,13 @@ const PANEL_FIELDS: readonly PanelField[] = [
 		descriptionKey: "configDescModel",
 		search: true,
 	},
+	{
+		id: PANEL_FIELD.escalateModel,
+		kind: "choice",
+		labelKey: "configLabelEscalateModel",
+		descriptionKey: "configDescEscalateModel",
+		search: true,
+	},
 	{ id: PANEL_FIELD.apiKeyEnv, kind: "text", labelKey: "configLabelApiKeyEnv", descriptionKey: "configDescApiKeyEnv" },
 	{ id: PANEL_FIELD.endpoint, kind: "text", labelKey: "configLabelEndpoint", descriptionKey: "configDescEndpoint" },
 	{ id: PANEL_FIELD.timeoutMs, kind: "choice", labelKey: "configLabelTimeout", descriptionKey: "configDescTimeout" },
@@ -225,6 +238,8 @@ function fieldOptions(id: PanelFieldId, models: readonly ModelRef[]): PanelOptio
 			return providerOptions();
 		case PANEL_FIELD.model:
 			return modelOptions(models);
+		case PANEL_FIELD.escalateModel:
+			return escalateModelOptions(models);
 		case PANEL_FIELD.timeoutMs:
 			return numberOptions(TIMEOUT_VALUES);
 		default:
@@ -247,6 +262,8 @@ function readField(config: JsonRenderConfig, id: PanelFieldId): string {
 			return config.composition.provider;
 		case PANEL_FIELD.model:
 			return config.composition.model;
+		case PANEL_FIELD.escalateModel:
+			return config.composition.escalateModel;
 		case PANEL_FIELD.apiKeyEnv:
 			return config.composition.apiKeyEnv;
 		case PANEL_FIELD.endpoint:
@@ -271,6 +288,8 @@ function writeField(config: JsonRenderConfig, id: PanelFieldId, value: string): 
 			return withComposition(config, { provider: value as CompositionProvider });
 		case PANEL_FIELD.model:
 			return withComposition(config, { model: value });
+		case PANEL_FIELD.escalateModel:
+			return withComposition(config, { escalateModel: value });
 		case PANEL_FIELD.apiKeyEnv:
 			return withComposition(config, { apiKeyEnv: value });
 		case PANEL_FIELD.endpoint:
@@ -396,6 +415,13 @@ export function buildSettingItems(
 		const description = i18n.t(field.descriptionKey);
 		const options = fieldOptions(field.id, models);
 		const stored = readField(config, field.id);
+		if (
+			(field.id === PANEL_FIELD.model || field.id === PANEL_FIELD.escalateModel) &&
+			stored &&
+			!options.some((option) => option.value === stored)
+		) {
+			options.push({ label: stored, value: stored });
+		}
 		const currentValue =
 			field.kind === "text"
 				? stored || i18n.t("configValueUnset")
@@ -447,7 +473,16 @@ export function applyPanelChange(
 	const field = PANEL_FIELDS.find((candidate) => candidate.id === id);
 	if (!field) return undefined;
 	if (field.kind === "text") return normalizeConfig(writeField(config, field.id, value));
-	const stored = optionValueFromLabel(fieldOptions(field.id, models), value);
+	const options = fieldOptions(field.id, models);
+	const currentStored = readField(config, field.id);
+	if (
+		(field.id === PANEL_FIELD.model || field.id === PANEL_FIELD.escalateModel) &&
+		currentStored &&
+		!options.some((option) => option.value === currentStored)
+	) {
+		options.push({ label: currentStored, value: currentStored });
+	}
+	const stored = optionValueFromLabel(options, value);
 	if (stored === undefined) return undefined;
 	return normalizeConfig(writeField(config, field.id, stored));
 }

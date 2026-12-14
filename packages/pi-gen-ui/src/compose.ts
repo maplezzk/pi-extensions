@@ -45,6 +45,8 @@ export interface ResolvedComposition {
   apiKey: string;
   /** Evaluation model id. */
   model: string;
+  /** Optional second model to retry with when the first tree is hollow. */
+  escalateModel?: string;
   /** Endpoint override for the TypeSafe transport, when configured. */
   endpoint?: string;
 }
@@ -74,11 +76,13 @@ export function resolveComposition(options: {
   /** Finish a provider once its key is known to be present. */
   const build = (provider: ConcreteCompositionProvider, keyEnv: string, apiKey: string): ResolvedComposition => {
     const model = composition.model || PROVIDER_DEFAULTS[provider].model;
+    const escalateModel = composition.escalateModel.trim() || undefined;
     return {
       provider,
       keyEnv,
       apiKey,
       model,
+      ...(escalateModel ? { escalateModel } : {}),
       ...(provider === "typesafe" && composition.endpoint ? { endpoint: composition.endpoint } : {}),
     };
   };
@@ -122,6 +126,10 @@ export interface CompositionStepEvent {
   type: "step";
   spec: Spec;
   step: CompositionStepInfo;
+  /** Model that produced this snapshot when escalation is active. */
+  model?: string;
+  /** Models whose hollow trees were discarded before this attempt. */
+  escalatedFrom?: string[];
 }
 
 /** Terminal event. `spec` is null when the composer produced no usable tree. */
@@ -132,6 +140,10 @@ export interface CompositionCompleteEvent {
   elapsedMs: number;
   inputTokens: number | null;
   stopReason: "finish" | "limit" | "unavailable";
+  /** Model that produced the final tree when escalation is active. */
+  model?: string;
+  /** Models whose hollow trees were discarded before the final model succeeded. */
+  escalatedFrom?: string[];
 }
 
 /** Events yielded by `composeSpec`. */
@@ -318,5 +330,65 @@ export async function* composeSpec(options: ComposeSpecOptions): AsyncGenerator<
         stopReason: (event.stopReason as CompositionCompleteEvent["stopReason"]) ?? "finish",
       };
     }
+  }
+}
+
+/**
+ * Whether a composed spec is usable enough to stop escalating.
+ *
+ * A tree with only the root while several candidates were offered is the failure mode the
+ * Perplexity flash model showed on live runs; it is treated as hollow and retried on the
+ * next model in the ladder. A missing spec is always hollow.
+ */
+export function isHollowSpec(spec: Spec | null | undefined, candidateCount: number): boolean {
+  if (!spec) return true;
+  const elements = Object.keys((spec.elements ?? {}) as Record<string, unknown>).length;
+  return candidateCount > 1 && elements < 2;
+}
+
+/**
+ * Compose with an optional escalation model.
+ *
+ * The first model's events are buffered until it finishes. If its tree is usable they are
+ * emitted unchanged; if it is hollow the buffer is discarded and the escalation model runs
+ * with normal streaming. A model is never repeated when both fields name the same id.
+ */
+export async function* composeSpecEscalating(
+  options: ComposeSpecOptions & { escalateModel?: string },
+): AsyncGenerator<CompositionEvent> {
+  const models = [options.model];
+  const escalateModel = options.escalateModel?.trim();
+  if (escalateModel && escalateModel !== options.model) models.push(escalateModel);
+  const escalatedFrom: string[] = [];
+
+  for (const [index, model] of models.entries()) {
+    const isLast = index === models.length - 1;
+    const buffered: CompositionEvent[] = [];
+    let complete: CompositionCompleteEvent | undefined;
+
+    for await (const event of composeSpec({ ...options, model })) {
+      if (event.type === "complete") {
+        complete = event;
+        if (isLast) {
+          yield { ...event, model, escalatedFrom: [...escalatedFrom] };
+          continue;
+        }
+        buffered.push(event);
+      } else if (isLast) {
+        yield { ...event, model, escalatedFrom: [...escalatedFrom] };
+      } else {
+        buffered.push(event);
+      }
+    }
+
+    if (!complete) continue;
+    if (isLast) return;
+    if (!isHollowSpec(complete.spec, options.candidates.length)) {
+      for (const event of buffered) {
+        yield { ...event, model, escalatedFrom: [...escalatedFrom] };
+      }
+      return;
+    }
+    escalatedFrom.push(model);
   }
 }

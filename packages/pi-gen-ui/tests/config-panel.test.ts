@@ -22,6 +22,7 @@ function customConfig(): JsonRenderConfig {
 			enabled: false,
 			provider: "gateway",
 			model: "typesafe-ai/jev",
+			escalateModel: "pplx-decider-latest",
 			apiKeyEnv: "MY_KEY",
 			endpoint: "https://example.test/v1",
 			timeoutMs: 30000,
@@ -44,6 +45,7 @@ const CONFIG_FIELDS: readonly string[] = [
 	"composition.enabled",
 	"composition.provider",
 	"composition.model",
+	"composition.escalateModel",
 	"composition.apiKeyEnv",
 	"composition.endpoint",
 	"composition.timeoutMs",
@@ -150,4 +152,14 @@ test("model candidates are searchable by any part of the id, not just the prefix
 	assert.equal(filterOptions(options, "").length, options.length);
 	assert.equal(filterOptions(options, "   ").length, options.length);
 	assert.deepEqual(filterOptions(options, "nothing-matches"), []);
+});
+
+
+test("the escalation row keeps its explicit off value and the stored model", () => {
+	const picked = applyPanelChange(DEFAULT_CONFIG, PANEL_FIELD.escalateModel, "llm-proxy/LOW", MODELS);
+	assert.equal(picked?.composition.escalateModel, "llm-proxy/LOW");
+	const cleared = applyPanelChange(customConfig(), PANEL_FIELD.escalateModel, i18n.t("configEscalateOff"), MODELS);
+	assert.equal(cleared?.composition.escalateModel, "");
+	const custom = buildSettingItems(customConfig(), MODELS).find((item) => item.id === PANEL_FIELD.escalateModel);
+	assert.equal(custom?.currentValue, "pplx-decider-latest");
 });

@@ -42,6 +42,7 @@ const COMMAND_ACTIONS = [
 	"reset",
 	"provider",
 	"model",
+	"escalate",
 	"composition",
 	"catalog",
 ] as const;
@@ -57,6 +58,7 @@ const COMMAND_ARGUMENTS: readonly string[] = [
 	"composition on",
 	"composition off",
 	"model default",
+	"escalate off",
 	...COMPOSITION_PROVIDERS.map((provider) => `provider ${provider}`),
 ];
 
@@ -88,7 +90,9 @@ function writeCatalogReference(): string {
 function compositionState(availability: CompositionAvailability, config: JsonRenderConfig): string {
   if (!availability.available) return availability.reason ?? "unavailable";
   const resolved = resolveComposition({ config });
-  return resolved ? `${resolved.provider} (${resolved.keyEnv}, ${resolved.model})` : "available";
+  if (!resolved) return "available";
+  const ladder = resolved.escalateModel ? `${resolved.model} -> ${resolved.escalateModel}` : resolved.model;
+  return `${resolved.provider} (${resolved.keyEnv}, ${ladder})`;
 }
 
 /** Error text for notices, so a thrown non-Error still reports something usable. */
@@ -229,6 +233,22 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
     );
   }
 
+  /** Set or clear the model retried after a hollow first pass. */
+  function setEscalateModel(value: string, ctx: ExtensionCommandContext): void {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      notify(ctx, i18n.t("commandUsage"), "warning");
+      return;
+    }
+    const cleared = trimmed === MODEL_DEFAULT_VALUE || trimmed === "off" || trimmed === "none";
+    applyConfig(ctx, withComposition(config, { escalateModel: cleared ? "" : trimmed }));
+    notify(
+      ctx,
+      i18n.t("escalateModelSet", { model: cleared ? i18n.t("configEscalateOff") : trimmed }),
+      "info",
+    );
+  }
+
   /** Turn composition on or off. */
   function setComposition(value: string, ctx: ExtensionCommandContext): void {
     const on = COMPOSITION_ON_VALUES.includes(value);
@@ -298,6 +318,9 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
         return;
       case "model":
         setModel(rest, ctx);
+        return;
+      case "escalate":
+        setEscalateModel(rest, ctx);
         return;
       case "composition":
         setComposition(rest, ctx);

@@ -31,6 +31,11 @@ export interface CompositionConfig {
   provider: CompositionProvider;
   /** Evaluation model id; an empty string uses the resolved provider's default. */
   model: string;
+  /**
+   * Optional second model used when the first pass returns a hollow tree (a root with no
+   * usable children while more than one candidate was offered). Empty disables escalation.
+   */
+  escalateModel: string;
   /** Environment variable holding the API key; empty uses the resolved provider's default. */
   apiKeyEnv: string;
   /** Endpoint override for the TypeSafe transport; empty uses the TypeSafe default. */
@@ -60,6 +65,7 @@ export const DEFAULT_CONFIG: JsonRenderConfig = {
     enabled: true,
     provider: "auto",
     model: "",
+    escalateModel: "",
     apiKeyEnv: "",
     endpoint: "",
     timeoutMs: 10000,
@@ -123,6 +129,7 @@ export function normalizeConfig(raw: unknown): JsonRenderConfig {
           ? (compositionRaw.provider as CompositionProvider)
           : DEFAULT_CONFIG.composition.provider,
       model: optionalString(compositionRaw.model, DEFAULT_CONFIG.composition.model),
+      escalateModel: optionalString(compositionRaw.escalateModel, DEFAULT_CONFIG.composition.escalateModel),
       apiKeyEnv: optionalString(compositionRaw.apiKeyEnv, DEFAULT_CONFIG.composition.apiKeyEnv),
       endpoint: optionalString(compositionRaw.endpoint, DEFAULT_CONFIG.composition.endpoint),
       timeoutMs: clampNumber({

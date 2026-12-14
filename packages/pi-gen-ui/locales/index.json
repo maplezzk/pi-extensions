@@ -28,8 +28,8 @@
     "en-US": "Open the pi-gen-ui configuration panel, or change one setting by argument, and print the component reference path"
   },
   "commandUsage": {
-    "zh-CN": "用法：/config:gen-ui 打开配置面板；也可带参数 enable|disable|status|reset|provider <auto|typesafe|gateway>|model <id>|composition <on|off>|catalog",
-    "en-US": "Usage: /config:gen-ui opens the configuration panel; arguments: enable|disable|status|reset|provider <auto|typesafe|gateway>|model <id>|composition <on|off>|catalog"
+    "zh-CN": "用法：/config:gen-ui 打开配置面板；也可带参数 enable|disable|status|reset|provider <auto|typesafe|gateway>|model <id>|escalate <id|off>|composition <on|off>|catalog",
+    "en-US": "Usage: /config:gen-ui opens the configuration panel; arguments: enable|disable|status|reset|provider <auto|typesafe|gateway>|model <id>|escalate <id|off>|composition <on|off>|catalog"
   },
   "configMenuTitle": {
     "zh-CN": "pi-gen-ui 配置",
@@ -306,5 +306,29 @@
   "composing": {
     "zh-CN": "正在组合面板…",
     "en-US": "Composing panel…"
+  },
+  "configLabelEscalateModel": {
+    "zh-CN": "升级模型",
+    "en-US": "Escalation model"
+  },
+  "configDescEscalateModel": {
+    "zh-CN": "第一次组合返回空树（只有根）时尝试的第二个模型；关闭则不升级。",
+    "en-US": "Optional second model tried when the first pass returns a hollow tree (root only). Off disables escalation."
+  },
+  "configEscalateOff": {
+    "zh-CN": "关（不升级）",
+    "en-US": "Off (no escalation)"
+  },
+  "escalateModelSet": {
+    "zh-CN": "升级模型设为 {model}",
+    "en-US": "Escalation model set to {model}"
+  },
+  "composeModelNote": {
+    "zh-CN": "模型：{model}{escalated}",
+    "en-US": "Model: {model}{escalated}"
+  },
+  "composeEscalatedFrom": {
+    "zh-CN": "（因空树从 {models} 升级）",
+    "en-US": " (escalated from {models} after a hollow tree)"
   }
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   composeSpec,
+  composeSpecEscalating,
   compositionAvailability,
   coreSupportsComposition,
   resolveComposition,
@@ -367,4 +368,62 @@ test("an HTTP failure with an empty body still reports the status", async () => 
     fetchImpl: (async () => new Response("", { status: 503 })) as unknown as typeof globalThis.fetch,
   });
   await assert.rejects(() => empty(TYPESAFE_ENDPOINT, { method: "POST", body: "{}" }), /\(HTTP 503\)\.$/);
+});
+
+
+test("resolveComposition carries a configured escalation model", () => {
+  const config = normalizeConfig({
+    composition: { provider: "typesafe", model: "pplx-decider-flash-latest", escalateModel: "pplx-decider-latest" },
+  });
+  assert.deepEqual(resolveComposition({ config, env: { TYPESAFE_API_KEY: "k" } }), {
+    provider: "typesafe",
+    keyEnv: "TYPESAFE_API_KEY",
+    apiKey: "k",
+    model: "pplx-decider-flash-latest",
+    escalateModel: "pplx-decider-latest",
+  });
+});
+
+test("composeSpecEscalating retries a hollow first pass on the next model", async () => {
+  const requests: Array<{ model: string; questions: Record<string, unknown> }> = [];
+  const fake = (async (_input: string | URL | Request, init?: RequestInit) => {
+    const body = JSON.parse(String(init?.body ?? "{}")) as {
+      model?: string;
+      questions?: Record<string, { criteria?: Record<string, string> }>;
+    };
+    requests.push({ model: body.model ?? "", questions: body.questions ?? {} });
+    const answers: Record<string, { type: "choice"; choice: string }> = {};
+    for (const [name, question] of Object.entries(body.questions ?? {})) {
+      const choices = Object.keys(question.criteria ?? {});
+      const useChoice = choices.find((choice) => choice.startsWith("use:") && choice !== "use:panel") ?? choices.find((choice) => choice === "use:title");
+      if (body.model === "pplx-decider-flash-latest") {
+        answers[name] = { type: "choice", choice: name === "root" ? choices[0]! : "omit" };
+      } else {
+        answers[name] = { type: "choice", choice: name === "root" ? choices[0]! : useChoice ?? choices[0]! };
+      }
+    }
+    return Response.json({ model: body.model, answers, usage: { input_tokens: 10 } });
+  }) as unknown as typeof globalThis.fetch;
+
+  const events: CompositionEvent[] = [];
+  for await (const event of composeSpecEscalating({
+    prompt: "Show a titled panel.",
+    candidates: [boxCandidate, textCandidate],
+    apiKey: "ts-key",
+    model: "pplx-decider-flash-latest",
+    escalateModel: "pplx-decider-latest",
+    provider: "typesafe",
+    initialState: { title: "Deployments" },
+    fetchImpl: fake,
+  })) {
+    events.push(event);
+  }
+
+  const complete = events.at(-1);
+  assert.ok(complete && complete.type === "complete", "expected a terminal event");
+  assert.equal(complete.model, "pplx-decider-latest");
+  assert.deepEqual(complete.escalatedFrom, ["pplx-decider-flash-latest"]);
+  assert.ok(complete.spec && Object.keys(complete.spec.elements).length > 1, "expected a non-hollow tree");
+  assert.ok(requests.some((request) => request.model === "pplx-decider-flash-latest"));
+  assert.ok(requests.some((request) => request.model === "pplx-decider-latest"));
 });
