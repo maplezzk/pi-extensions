@@ -45,6 +45,11 @@ export interface SubagentActivityState {
   toolName?: string;
   toolStartedAt?: number;
   toolEndedAt?: number;
+  /**
+   * 真实人工已经在这个子会话里输入过：父端据此停止等待催办。
+   * 只由 `input` 事件的非 extension 来源写入，扩展注入的提示不算接管。
+   */
+  hasUserTakeover?: boolean;
 }
 
 export type ActivityReadResult =
@@ -55,7 +60,8 @@ export type SubagentShutdownReason = "quit" | "reload" | "new" | "resume" | "for
 
 export interface SubagentActivityRecorder {
   sessionStart(): void;
-  input(): void;
+  /** `manual` 表示真实人工输入；extension 注入（压缩提示、父端催办）必须传 false。 */
+  input(manual?: boolean): void;
   beforeAgentStart(): void;
   agentStart(): void;
   agentEndWaiting(): void;
@@ -132,6 +138,11 @@ function validateBoolean(object: Record<string, unknown>, fieldName: string): st
   return typeof object[fieldName] === "boolean" ? null : `${fieldName} must be a boolean`;
 }
 
+function validateOptionalBoolean(object: Record<string, unknown>, fieldName: string): string | null {
+  const value = object[fieldName];
+  return value == null || typeof value === "boolean" ? null : `${fieldName} must be a boolean when present`;
+}
+
 function validateOptionalActivityString(object: Record<string, unknown>, fieldName: string): string | null {
   const value = object[fieldName];
   if (value == null) return null;
@@ -179,6 +190,7 @@ function validateActivity(value: unknown, expectedRunningChildId: string): Activ
     validateOptionalActivityString(object, "messageEventType"),
     validateOptionalActivityString(object, "toolCallId"),
     validateOptionalActivityString(object, "toolName"),
+    validateOptionalBoolean(object, "hasUserTakeover"),
   ].find((error) => error != null);
   if (validationError) return invalidActivity(validationError);
 
@@ -394,8 +406,10 @@ export function createSubagentActivityRecorder(params: {
         delete current.waitingSince;
       }, "immediate");
     },
-    input() {
-      record("input", () => {}, "immediate");
+    input(manual?: boolean) {
+      record("input", (current) => {
+        if (manual) current.hasUserTakeover = true;
+      }, "immediate");
     },
     beforeAgentStart() {
       record("before_agent_start", (current, observedAt) => {

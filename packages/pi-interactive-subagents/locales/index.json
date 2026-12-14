@@ -7,6 +7,26 @@
     "zh-CN": "【压缩完成提醒】\n• 任务状态已保存，且当前正在等待上级输入。\n• 若已完成 → 调用 subagent_done 上报结果。\n• 需要主 agent 协助 → 调用 caller_ping；仍在处理 → 忽略。",
     "en-US": "[Compaction completion reminder]\n• Your task state has been saved and the session is waiting for the parent.\n• If done → call subagent_done to report your result.\n• Need help from the main agent → call caller_ping; still working → ignore."
   },
+  "squashCompletionNudgeWithText": {
+    "zh-CN": "【压缩完成提醒】\n• 任务状态已保存，且当前正在等待上级输入。\n• 压缩前最后一段正常文本（仅供参考，未自动上报）：\n{excerpt}\n• 若已完成 → 调用 subagent_done 上报结果。\n• 需要主 agent 协助 → 调用 caller_ping；仍在处理 → 忽略。",
+    "en-US": "[Compaction completion reminder]\n• Your task state has been saved and the session is waiting for the parent.\n• Last normal text before compaction (reference only, not reported automatically):\n{excerpt}\n• If done → call subagent_done to report your result.\n• Need help from the main agent → call caller_ping; still working → ignore."
+  },
+  "squashCompletionNudgeWithExcerpt": {
+    "zh-CN": "【压缩完成提醒】\n• 任务状态已保存，且当前正在等待上级输入。\n• 压缩前最后一段正常文本共 {totalChars} 字符，这里只保留开头节选：\n{excerpt}\n• 需要完整原文时用 read 工具读取 {path}（只读文件，未自动上报，不要因为看到旧结论就重跑旧任务）。\n• 若已完成 → 调用 subagent_done 上报结果。\n• 需要主 agent 协助 → 调用 caller_ping；仍在处理 → 忽略。",
+    "en-US": "[Compaction completion reminder]\n• Your task state has been saved and the session is waiting for the parent.\n• The last normal text before compaction is {totalChars} characters; only the opening excerpt is included here:\n{excerpt}\n• Read {path} with the read tool when you need the full text (read-only file, not reported automatically; do not redo the old task just because you see an older conclusion).\n• If done → call subagent_done to report your result.\n• Need help from the main agent → call caller_ping; still working → ignore."
+  },
+  "waitingNudgeFirst": {
+    "zh-CN": "【等待催办】子 Agent「{name}」已连续等待 30 秒。若任务已完成 → 立即调用 subagent_done 上报结果；被阻塞 → 调用 caller_ping 说明阻塞点；仍在处理 → 忽略本提醒，继续工作。",
+    "en-US": "[Waiting nudge] Sub-agent \"{name}\" has been waiting for 30 seconds. If the task is done → call subagent_done now; if blocked → call caller_ping with the blocker; still working → ignore this reminder and continue."
+  },
+  "waitingNudgeSecond": {
+    "zh-CN": "【等待催办·第二次】子 Agent「{name}」已连续等待 60 秒。若任务已完成 → 立即调用 subagent_done 上报结果；被阻塞 → 调用 caller_ping 说明阻塞点；仍在处理 → 忽略本提醒，继续工作。",
+    "en-US": "[Waiting nudge, second] Sub-agent \"{name}\" has been waiting for 60 seconds. If the task is done → call subagent_done now; if blocked → call caller_ping with the blocker; still working → ignore this reminder and continue."
+  },
+  "waitingBlockedParent": {
+    "zh-CN": "子 Agent「{name}」已连续等待 {elapsed}，仍未上报结果或阻塞原因。可以检查它的 pane、用 subagent_resume 继续，或调用 subagent_interrupt 终止。",
+    "en-US": "Sub-agent \"{name}\" has been waiting for {elapsed} without reporting a result or a blocker. Check its pane, continue it with subagent_resume, or call subagent_interrupt to stop it."
+  },
   "muxCommandDescription": {
     "zh-CN": "配置 subagent 使用的终端复用器及 Herdr 布局模式",
     "en-US": "Configure the subagent multiplexer and Herdr layout mode"
