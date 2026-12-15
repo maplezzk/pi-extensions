@@ -293,7 +293,62 @@ test("!command apiKey is resolved by Pi Core on refresh command, rejected when p
 	assert.equal(fetchCalls, 1);
 	assert.equal(runtime.getModels("cmd")[0]?.id, "Bearer resolved-from-cmd");
 
-	// 3. Setting a runtime API key overrides !command in models.json directly.
+	// 2b. Offline restore (allowNetwork: false on a fresh runtime) restores the persisted !command catalog with 0 fetches.
+	const offlineQueued: Array<{ id: string; config: ProviderConfig }> = [];
+	await discoveryExtension({
+		registerProvider: (id: string, config: ProviderConfig) => offlineQueued.push({ id, config }),
+		unregisterProvider: () => {},
+		registerCommand: () => {},
+		registerEntryRenderer: () => {},
+		on: () => {},
+	} as unknown as ExtensionAPI);
+	const offlineRuntime = await ModelRuntime.create({
+		modelsPath: h.modelsPath,
+		authPath: h.authPath,
+		modelsStorePath: h.storePath,
+		refreshOnCreate: false,
+	});
+	const origOfflineRefresh = offlineRuntime.refresh.bind(offlineRuntime);
+	const offlinePending: Promise<unknown>[] = [];
+	offlineRuntime.refresh = ((opts?: Parameters<ModelRuntime["refresh"]>[0]) => {
+		const p = origOfflineRefresh(opts);
+		offlinePending.push(p);
+		return p;
+	}) as typeof offlineRuntime.refresh;
+	for (const { id, config } of offlineQueued) offlineRuntime.registerProvider(id, config);
+	await Promise.all(offlinePending);
+	offlineRuntime.refresh = origOfflineRefresh;
+	await offlineRuntime.refresh({ allowNetwork: false });
+	assert.equal(fetchCalls, 1, "offline restore for models.json !command must not make network requests");
+	assert.equal(offlineRuntime.getModels("cmd")[0]?.id, "Bearer resolved-from-cmd");
+
+	// 2c. Changing the !command string in models.json invalidates the stored offline entry.
+	await writeFile(h.modelsPath, JSON.stringify({
+		providers: {
+			cmd: {
+				baseUrl: "https://example.test/v1",
+				api: "openai-completions",
+				apiKey: "!echo different-cmd",
+				discoverModels: true,
+			},
+		},
+	}));
+	await offlineRuntime.refresh({ allowNetwork: false });
+	assert.deepEqual(offlineRuntime.getModels("cmd"), [], "changed !command must invalidate stored offline entry");
+
+	// Restore original !command before testing runtime override.
+	await writeFile(h.modelsPath, JSON.stringify({
+		providers: {
+			cmd: {
+				baseUrl: "https://example.test/v1",
+				api: "openai-completions",
+				apiKey: "!echo resolved-from-cmd",
+				discoverModels: true,
+			},
+		},
+	}));
+
+	// 3. Setting a runtime API key overrides !command in models.json directly and stays isolated after removal.
 	await runtime.setRuntimeApiKey("cmd", "sk-runtime");
 	await commands.get("config:model-discovery-refresh")!.handler("", {
 		hasUI: true,
@@ -302,6 +357,8 @@ test("!command apiKey is resolved by Pi Core on refresh command, rejected when p
 	} as unknown as Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1]);
 	assert.equal(fetchCalls, 2);
 	assert.equal(runtime.getModels("cmd")[0]?.id, "Bearer sk-runtime");
+	await runtime.removeRuntimeApiKey("cmd");
+	assert.equal(runtime.getModels("cmd").some((m) => m.id === "Bearer sk-runtime"), false, "runtime key catalog must not leak back to !command");
 
 	// 4. Failing !command in models.json redacts the shell command arguments in refresh notices.
 	await runtime.removeRuntimeApiKey("cmd");

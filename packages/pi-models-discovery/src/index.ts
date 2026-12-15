@@ -9,9 +9,9 @@
  *   每次 refreshModels 重读当前 models.json 配置，并全程复用 Pi 的代次、并发取消（context.signal）
  *   与发布队列（context.publish）。
  * - 持久化走 Pi 原生 ModelsStore（context.stored + context.publish({ persist })，落盘到 models-store.json）。
- *   配置指纹（baseUrl+api+modelsUrl+解析后 headers+compat）以 SHA-256 保存于扩展专用的
- *   discoveryFingerprint 字段，不占用远端 HTTP 校验用的 etag/lastModified，也不落盘明文密钥；
- *   若 store 中已存在非本扩展写入的条目（如 Pi 内置远端目录），不覆盖也不删除。
+ *   配置指纹（baseUrl+api+modelsUrl+解析后 headers+compat 及当前 api_key/凭据环境，不含易变 OAuth token）
+ *   以 SHA-256 保存于扩展专用的 discoveryFingerprint 字段，不占用远端 HTTP 校验用的 etag/lastModified，
+ *   也不落盘明文密钥；若 store 中已存在非本扩展写入的条目（如 Pi 内置远端目录），不覆盖也不删除。
  * - 离线阶段（allowNetwork=false，含启动、pi --list-models、pi -p、PI_OFFLINE）直接从 context.stored 恢复，
  *   不发起网络请求；无匹配缓存时返回 undefined，保留 models.json 手写 models 回退，同时不阻断后续在线阶段。
  * - 在线阶段（allowNetwork=true，含交互/RPC 后台刷新、打开 /model、/config:model-discovery-refresh 与面板刷新）
@@ -629,6 +629,8 @@ function notifyRegistrationSettled(runtime: DiscoveryRuntime, providerId: string
  *   通过 context.publish({ persist }) 持久化，全程遵守 context.signal。
  */
 function createRefreshModels(providerId: string, runtime: DiscoveryRuntime) {
+	// 记录本次两阶段刷新里离线阶段是否收到存储/运行期凭据，用于区分 models.json "!command" 与外部凭据覆盖。
+	let offlineSawCredential = false;
 	return async (context: RefreshModelsContext): Promise<ProviderModelConfig[]> => {
 		const signal = context.signal;
 		if (signal?.aborted) throw abortError(signal);
@@ -641,6 +643,7 @@ function createRefreshModels(providerId: string, runtime: DiscoveryRuntime) {
 		}
 
 		if (!context.allowNetwork) {
+			offlineSawCredential = context.credential !== undefined;
 			try {
 				const restored = restoreStoredModels(entry, context.stored, context.credential);
 				return restored ? applyProviderDefaults(restored, entry) : (undefined as unknown as ProviderModelConfig[]);
@@ -655,8 +658,10 @@ function createRefreshModels(providerId: string, runtime: DiscoveryRuntime) {
 
 		const applied = applyProviderDefaults(refreshed, entry);
 		const shouldPersist = !isForeignStoreOwner(providerId, context.stored, entry);
+		// models.json "!command" 在离线阶段无 context.credential，持久化时复用同一指纹输入以保证离线可恢复。
+		const storeCredential = entry.apiKey?.startsWith("!") && !offlineSawCredential ? undefined : context.credential;
 		const published = shouldPersist
-			? await context.publish({ persist: toStoreEntry(entry, refreshed, context.credential) })
+			? await context.publish({ persist: toStoreEntry(entry, refreshed, storeCredential) })
 			: await context.publish({});
 		if (signal?.aborted) throw abortError(signal);
 		if (published) {
