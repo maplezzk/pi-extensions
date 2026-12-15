@@ -64,28 +64,12 @@
     "en-US": "{id}: model discovery failed ({reason}); keeping stored models, handwritten models in models.json, or no models available"
   },
   "refreshSkipped": {
-    "zh-CN": "本次在线刷新未完成（已被跳过或被更新的刷新取代）",
-    "en-US": "Online refresh did not complete (skipped or superseded by a newer refresh)"
+    "zh-CN": "本次在线刷新未完成（可能未配置鉴权而被 Pi 跳过，或已被更新的刷新取代；本地无鉴权服务可设置占位 apiKey 或 /login）",
+    "en-US": "Online refresh did not complete (skipped by Pi due to missing auth, or superseded by a newer refresh; local keyless services can set a placeholder apiKey or use /login)"
   },
   "discoveredInfo": {
     "zh-CN": "{id}: 发现 {count} 个模型（{models}）",
     "en-US": "{id}: discovered {count} models ({models})"
-  },
-  "add": {
-    "zh-CN": "➕ 添加 provider",
-    "en-US": "➕ Add provider"
-  },
-  "exit": {
-    "zh-CN": "退出",
-    "en-US": "Exit"
-  },
-  "title": {
-    "zh-CN": "模型发现 provider（共 {count} 个）",
-    "en-US": "Model-discovery providers ({count})"
-  },
-  "emptyTitle": {
-    "zh-CN": "模型发现 provider（暂无）",
-    "en-US": "Model-discovery providers (none)"
   },
   "providerId": {
     "zh-CN": "provider id（小写字母/数字/中划线，如 my-proxy）",
@@ -112,24 +96,12 @@
     "en-US": "API type"
   },
   "apiKey": {
-    "zh-CN": "apiKey（可留空；支持 $ENV_VAR）",
-    "en-US": "apiKey (optional; supports $ENV_VAR)"
+    "zh-CN": "apiKey（支持 $ENV_VAR；无鉴权本地服务可填占位值如 ollama，已用 /login 可留空）",
+    "en-US": "apiKey (supports $ENV_VAR; use a placeholder like ollama for keyless local servers, or leave empty if using /login)"
   },
   "displayName": {
     "zh-CN": "显示名（可留空，默认 {id}）",
     "en-US": "Display name (optional; defaults to {id})"
-  },
-  "noKey": {
-    "zh-CN": "（无）",
-    "en-US": "(none)"
-  },
-  "confirmAdd": {
-    "zh-CN": "确认添加并写入 models.json？",
-    "en-US": "Add this provider and write it to models.json?"
-  },
-  "summary": {
-    "zh-CN": "id: {id}\nbaseUrl: {baseUrl}\napi: {api}\napiKey: {apiKey}\nname: {name}",
-    "en-US": "id: {id}\nbaseUrl: {baseUrl}\napi: {api}\napiKey: {apiKey}\nname: {name}"
   },
   "written": {
     "zh-CN": "已写入 models.json（备份：{backup}）",
@@ -143,33 +115,9 @@
     "zh-CN": "{id}: 配置已保存，但首次发现失败；服务恢复后可在 /config:model-discovery 中重新发现",
     "en-US": "{id}: configuration saved, but initial discovery failed; rediscover with /config:model-discovery after the service recovers"
   },
-  "rediscover": {
-    "zh-CN": "🔄 重新发现模型",
-    "en-US": "🔄 Rediscover models"
-  },
-  "remove": {
-    "zh-CN": "🗑 删除该 provider",
-    "en-US": "🗑 Remove provider"
-  },
-  "back": {
-    "zh-CN": "返回",
-    "en-US": "Back"
-  },
-  "manageTitle": {
-    "zh-CN": "{id}\nbaseUrl: {baseUrl}\napi: {api}",
-    "en-US": "{id}\nbaseUrl: {baseUrl}\napi: {api}"
-  },
   "rediscovered": {
     "zh-CN": "{id}: 重新发现 {count} 个模型",
     "en-US": "{id}: rediscovered {count} models"
-  },
-  "confirmRemove": {
-    "zh-CN": "删除 provider \"{id}\"？",
-    "en-US": "Remove provider \"{id}\"?"
-  },
-  "removeMessage": {
-    "zh-CN": "将从 models.json 移除该 provider 并注销其模型。此操作可重新添加恢复。",
-    "en-US": "This removes the provider and unregisters its models from models.json. It can be added again later."
   },
   "removed": {
     "zh-CN": "已删除 {id}（备份：{backup}）",
@@ -240,8 +188,8 @@
     "en-US": "modelApis must be a JSON object mapping model IDs to nonempty API strings; invalid configuration is not applied."
   },
   "panelDescApiKey": {
-    "zh-CN": "可留空；支持 $ENV_VAR 插值。",
-    "en-US": "Optional; supports $ENV_VAR interpolation."
+    "zh-CN": "支持 $ENV_VAR 插值；无鉴权本地服务可填占位值（如 ollama），已用 /login 可留空。",
+    "en-US": "Supports $ENV_VAR interpolation; use a placeholder (e.g. ollama) for keyless local servers, or leave empty if using /login."
   },
   "panelLabelRediscover": {
     "zh-CN": "立即重新发现模型",

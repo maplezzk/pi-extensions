@@ -177,15 +177,22 @@ test("api 选择子菜单支持上下选择与 Esc 取消", () => {
 	assert.equal(selected, "openai-responses");
 });
 
-test("文本子菜单支持 Esc 取消与 invalidate", () => {
+test("文本子菜单支持 Esc 取消、invalidate，且重开时预填最新编辑值", () => {
 	initTheme("dark");
-	const row = buildProviderItems(customProvider()).find((item) => item.id === PROVIDER_FIELD.name)!;
+	let current = customProvider();
+	const row = buildProviderItems(current, () => current).find((item) => item.id === PROVIDER_FIELD.name)!;
 	let submitted: string | undefined = "initial";
 	const submenu = row.submenu!(row.currentValue, (value) => { submitted = value; });
 	assert.ok(submenu.render(80).length > 0);
 	submenu.invalidate?.();
 	submenu.handleInput!("\u001B");
 	assert.equal(submitted, undefined);
+
+	// Update current provider in-place, then reopen the same row submenu and press Enter.
+	current = { ...current, name: "Updated Proxy" };
+	const reopened = row.submenu!("Updated Proxy", (value) => { submitted = value; });
+	reopened.handleInput!("\r");
+	assert.equal(submitted, "Updated Proxy");
 });
 
 test("openDiscoveryPanel 覆盖添加 provider 校验失败、取消、成功以及删除取消路径", async () => {

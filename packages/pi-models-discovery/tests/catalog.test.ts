@@ -220,7 +220,7 @@ test("modelApis changes and removals reuse stored catalog without retaining old 
 	}
 });
 
-test("shared discovery requests keep each provider's modelApis independent and match exact IDs", async (t) => {
+test("multiple providers keep each provider's modelApis independent and match exact IDs", async (t) => {
 	const h = await discoveryHarness(t, [{ id: "model-a" }, { id: "model-a-large" }]);
 	await h.configure({
 		foo: { ...discoveryProvider, modelApis: { "model-a": "openai-responses", missing: "custom-api" } },
@@ -229,7 +229,7 @@ test("shared discovery requests keep each provider's modelApis independent and m
 	});
 	await h.start();
 	await h.runRefreshCommand();
-	assert.equal(h.requests.length, 1);
+	assert.equal(h.requests.length, 3);
 	for (const [id, api] of [["foo", "openai-responses"], ["bar", "anthropic-messages"], ["plain", "openai-completions"]]) {
 		assert.deepEqual(h.runtime.getModels(id).map((m) => [m.id, m.api]), [
 			["model-a", api], ["model-a-large", "openai-completions"],
@@ -260,7 +260,7 @@ test("modelApis works with any provider default and built-in or custom API overr
 	}])));
 	await h.start();
 	await h.runRefreshCommand();
-	assert.equal(h.requests.length, 1);
+	assert.equal(h.requests.length, cases.length);
 	const store = await h.readStore();
 	for (const [i, [api, override]] of cases.entries()) {
 		const id = `provider-${i}`;
@@ -343,9 +343,10 @@ test("discovery defaults to baseUrl/models when modelsUrl is absent or empty", a
 	});
 	await h.start();
 	await h.runRefreshCommand();
-	assert.deepEqual(h.requests.map((r) => r.url), ["https://api.example.com/v1/models"]);
+	assert.deepEqual([...new Set(h.requests.map((r) => r.url))], ["https://api.example.com/v1/models"]);
+	assert.equal(h.requests.length, 3);
 	assert.equal(h.registrations.size, 3);
-	for (const id of ["absent", "empty", "nonString"]) assert.equal(h.runtime.getModels(id)[0]?.id, "model-1");
+	for (const id of ["absent", "empty", "nonString"]) assert.match(h.runtime.getModels(id)[0]?.id ?? "", /^model-\d+$/);
 });
 
 test("modelsUrl is used verbatim with existing authentication and refresh behavior", async (t) => {
@@ -383,19 +384,18 @@ test("modelsUrl is used verbatim with existing authentication and refresh behavi
 	assert.equal(h.runtime.getModels("foo")[0]?.id, "model-3");
 });
 
-test("request dedup separates different modelsUrl values and shares identical endpoints", async (t) => {
+test("distinct modelsUrl values route each provider to its configured catalog endpoint", async (t) => {
 	const h = await discoveryHarness(t);
+	t.mock.method(globalThis, "fetch", async (url: string) =>
+		Response.json({ data: [{ id: `model-${new URL(url).pathname.slice(1)}` }] }));
 	await h.configure({
 		foo: { ...discoveryProvider, modelsUrl: "https://catalog.example.com/first" },
 		bar: { ...discoveryProvider, modelsUrl: "https://catalog.example.com/second" },
-		shared: { ...discoveryProvider, baseUrl: "https://other.example.com/v1", modelsUrl: "https://catalog.example.com/first" },
 	});
 	await h.start();
 	await h.runRefreshCommand();
-	assert.deepEqual(h.requests.map((r) => r.url), ["https://catalog.example.com/first", "https://catalog.example.com/second"]);
-	assert.equal(h.runtime.getModels("foo")[0]?.id, "model-1");
-	assert.equal(h.runtime.getModels("bar")[0]?.id, "model-2");
-	assert.equal(h.runtime.getModels("shared")[0]?.id, "model-1");
+	assert.equal(h.runtime.getModels("foo")[0]?.id, "model-first");
+	assert.equal(h.runtime.getModels("bar")[0]?.id, "model-second");
 });
 
 test("shared modelsUrl does not mix provider compatibility settings", async (t) => {
@@ -431,7 +431,7 @@ test("a failing modelsUrl keeps handwritten fallback without retrying baseUrl an
 	assert.deepEqual(h.runtime.getModels("failed").map((m) => m.id), ["handwritten"]);
 
 	const firstRefresh = await h.refreshOnline();
-	assert.deepEqual(requests, [modelsUrl, "https://api.example.com/v1/models"]);
+	assert.deepEqual([...requests].sort(), ["https://api.example.com/v1/models", modelsUrl]);
 	assert.ok(firstRefresh.errors.has("failed"));
 	assert.equal(firstRefresh.errors.has("healthy"), false);
 	assert.deepEqual(h.runtime.getModels("failed").map((m) => m.id), ["handwritten"], "do not override handwritten fallback models");

@@ -158,6 +158,23 @@ test("models-store.json never persists plaintext apiKey or header secrets and in
 	await h.runtime.refresh({ allowNetwork: true });
 	assert.equal(fetchCount, 2);
 	assert.deepEqual(h.runtime.getModels("proxy").map((m) => m.id), ["model-2"]);
+
+	// Changing headers also invalidates stored fingerprint.
+	await h.configure({
+		proxy: {
+			baseUrl: "https://proxy.example.com/v1",
+			api: "openai-completions",
+			apiKey: "sk-rotated-key",
+			headers: { "X-Secret-Token": "tok-rotated-header" },
+			discoverModels: true,
+		},
+	});
+	await h.start();
+	assert.deepEqual(h.runtime.getModels("proxy"), [], "changed headers must invalidate previous store entry");
+	assert.equal(fetchCount, 2);
+	await h.runtime.refresh({ allowNetwork: true });
+	assert.equal(fetchCount, 3);
+	assert.deepEqual(h.runtime.getModels("proxy").map((m) => m.id), ["model-3"]);
 });
 
 test("online refresh failure preserves previously stored models without corrupting models-store.json", async (t) => {
@@ -192,42 +209,7 @@ test("online refresh failure preserves previously stored models without corrupti
 	assert.deepEqual(store.proxy.models.map((m) => m.id), ["stable-model"]);
 });
 
-test("keyless provider persists via /config:model-discovery-refresh and restores offline on next startup", async (t) => {
-	const h = await createRuntimeHarness(t);
-	let fetchCount = 0;
-	t.mock.method(globalThis, "fetch", async () => {
-		fetchCount++;
-		return Response.json({ data: [{ id: "local-llama" }] });
-	});
-
-	await h.configure({
-		local: {
-			baseUrl: "http://127.0.0.1:8000/v1",
-			api: "openai-completions",
-			discoverModels: true,
-		},
-	});
-	await h.start();
-	assert.equal(fetchCount, 0);
-
-	await h.commands.get("config:model-discovery-refresh")!.handler("", {
-		hasUI: true,
-		modelRegistry: h.registry,
-		ui: { notify: () => {} },
-	} as unknown as Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1]);
-	assert.equal(fetchCount, 1);
-	assert.deepEqual(h.runtime.getModels("local").map((m) => m.id), ["local-llama"]);
-
-	const store = await h.readStore();
-	assert.deepEqual(store.local.models.map((m) => m.id), ["local-llama"]);
-
-	// Next startup restores keyless provider offline without network.
-	await h.start();
-	assert.equal(fetchCount, 1);
-	assert.deepEqual(h.runtime.getModels("local").map((m) => m.id), ["local-llama"]);
-});
-
-test("panel remove deletes provider from models.json, models-store.json, and ModelRuntime", async (t) => {
+test("panel remove deletes provider from models.json and ModelRuntime", async (t) => {
 	initTheme("dark");
 	const h = await createRuntimeHarness(t);
 	t.mock.method(globalThis, "fetch", async () => Response.json({ data: [{ id: "m1" }] }));
@@ -258,8 +240,6 @@ test("panel remove deletes provider from models.json, models-store.json, and Mod
 
 	const modelsJson = JSON.parse(await readFile(h.modelsPath, "utf8")) as { providers: Record<string, unknown> };
 	assert.equal("foo" in modelsJson.providers, false);
-	const store = await h.readStore();
-	assert.equal("foo" in store, false, "models-store.json entry must be cleared via context.publish({ persist: null })");
 	assert.deepEqual(h.runtime.getModels("foo"), []);
 });
 
@@ -329,94 +309,6 @@ test("context.signal aborts pre-aborted and mid-flight refreshModels without per
 		const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
 		assert.equal("foo" in parsed, false, "aborted refresh must not persist foo to models-store.json");
 	}
-});
-
-test("shared in-flight discovery isolates per-caller aborts and only aborts fetch when all waiters cancel", async (t) => {
-	const h = await createRuntimeHarness(t);
-	let fetchCalls = 0;
-	let capturedSignal: AbortSignal | undefined;
-	let resolveFetch!: (response: Response) => void;
-	let onFetchStarted: (() => void) | undefined;
-
-	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-		fetchCalls++;
-		capturedSignal = init.signal ?? undefined;
-		onFetchStarted?.();
-		return await new Promise<Response>((resolve, reject) => {
-			resolveFetch = resolve;
-			init.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
-		});
-	});
-
-	const sharedConfig = {
-		baseUrl: "https://shared.example.com/v1",
-		api: "openai-completions",
-		apiKey: "sk-shared",
-		discoverModels: true,
-	};
-	await h.configure({ foo: sharedConfig, bar: sharedConfig });
-	await h.start();
-
-	const fooRefresh = h.registrations.get("foo")!.refreshModels!;
-	const barRefresh = h.registrations.get("bar")!.refreshModels!;
-
-	// Case A: foo aborts while bar stays active -> underlying fetch stays alive and bar succeeds.
-	const fooAbort = new AbortController();
-	const barAbort = new AbortController();
-	let fooPublished = false;
-	let barPublished = false;
-
-	const firstFetchStarted = new Promise<void>((resolve) => {
-		onFetchStarted = resolve;
-	});
-	const fooPromise = fooRefresh({
-		allowNetwork: true,
-		signal: fooAbort.signal,
-		publish: async () => {
-			fooPublished = true;
-			return true;
-		},
-	});
-	const barPromise = barRefresh({
-		allowNetwork: true,
-		signal: barAbort.signal,
-		publish: async () => {
-			barPublished = true;
-			return true;
-		},
-	});
-	await firstFetchStarted;
-	// Let barPromise attach as the second waiter before aborting foo.
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	assert.equal(fetchCalls, 1, "concurrent callers with identical endpoint must share one fetch");
-
-	fooAbort.abort(new Error("foo cancelled"));
-	await assert.rejects(() => fooPromise, /foo cancelled/);
-	assert.equal(fooPublished, false);
-	assert.equal(capturedSignal?.aborted, false, "underlying fetch must NOT abort while bar is still waiting");
-
-	resolveFetch(Response.json({ data: [{ id: "shared-model" }] }));
-	const barModels = await barPromise;
-	assert.deepEqual(barModels.map((m) => m.id), ["shared-model"]);
-	assert.equal(barPublished, true);
-
-	// Case B: both foo and bar abort -> underlying fetch aborts immediately.
-	const fooAbort2 = new AbortController();
-	const barAbort2 = new AbortController();
-	const secondFetchStarted = new Promise<void>((resolve) => {
-		onFetchStarted = resolve;
-	});
-	const p1 = fooRefresh({ allowNetwork: true, signal: fooAbort2.signal, publish: async () => true });
-	const p2 = barRefresh({ allowNetwork: true, signal: barAbort2.signal, publish: async () => true });
-	await secondFetchStarted;
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	assert.equal(fetchCalls, 2);
-	fooAbort2.abort(new Error("foo-2 cancelled"));
-	await assert.rejects(() => p1, /foo-2 cancelled/);
-	assert.equal(capturedSignal?.aborted, false, "still waiting on bar-2");
-	barAbort2.abort(new Error("bar-2 cancelled"));
-	await assert.rejects(() => p2, /bar-2 cancelled/);
-	assert.equal(capturedSignal?.aborted, true, "underlying fetch must abort once last waiter cancels");
 });
 
 test("ModelRuntime.refresh abort returns aborted=true with empty errors and preserves stored catalog", async (t) => {
@@ -654,12 +546,6 @@ test("command refresh uses Pi generation safety so a superseded refresh cannot o
 	releaseFirst(Response.json({ data: [{ id: "stale-old-model" }] }));
 	await oldRefreshCmd;
 	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["new-cred-model"]);
-	// Temporary runtime key catalog must NOT overwrite models-store.json under the static credential's fingerprint.
-	if (existsSync(h.storePath)) {
-		const raw = (await h.readStoreRaw()).trim();
-		const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-		assert.equal("foo" in parsed, false, "temporary runtime API key must not persist to models-store.json");
-	}
 });
 
 test("hand-editing both endpoint URL and apiKey in models.json never sends the new credential to the old URL", async (t) => {
@@ -712,52 +598,6 @@ test("hand-editing both endpoint URL and apiKey in models.json never sends the n
 	});
 	await h.runtime.refresh({ allowNetwork: true });
 	assert.equal(requests.length, 2, "provider without discoverModels must not send requests");
-});
-
-test("aborting a mixed fast+slow keyless fallback batch leaves no pending entry for later offline refreshes", async (t) => {
-	const h = await createRuntimeHarness(t);
-	let slowStarted!: () => void;
-	const slowFetchStarted = new Promise<void>((resolve) => {
-		slowStarted = resolve;
-	});
-
-	t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
-		if (url.includes("fast.example.test")) {
-			return Response.json({ data: [{ id: "fast-model" }] });
-		}
-		slowStarted();
-		return await new Promise<Response>((_resolve, reject) => {
-			init.signal?.addEventListener("abort", () => reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError")), { once: true });
-		});
-	});
-
-	await h.configure({
-		fast: { baseUrl: "https://fast.example.test/v1", api: "openai-completions", discoverModels: true },
-		slow: { baseUrl: "https://slow.example.test/v1", api: "openai-completions", discoverModels: true },
-	});
-	await h.start();
-
-	const controller = new AbortController();
-	const cmd = h.commands.get("config:model-discovery-refresh")!.handler("", {
-		hasUI: true,
-		modelRegistry: h.registry,
-		signal: controller.signal,
-		ui: { notify: () => {} },
-	} as unknown as Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1]);
-	await slowFetchStarted;
-	// Allow fast provider to settle before cancelling the batch.
-	await new Promise<void>((resolve) => setImmediate(resolve));
-	controller.abort(new Error("batch cancelled"));
-	await cmd;
-
-	// Subsequent unrelated offline refresh must NOT persist the cancelled fast result.
-	await h.runtime.refresh({ allowNetwork: false });
-	assert.deepEqual(h.runtime.getModels("fast"), []);
-	if (existsSync(h.storePath)) {
-		const raw = (await h.readStoreRaw()).trim();
-		const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
-		assert.equal("fast" in parsed, false, "cancelled fallback batch must not persist fast provider later");
-	}
 });
 
 test("built-in openai provider with discoverModels never overwrites or deletes Pi's native store entry", async (t) => {
@@ -857,52 +697,34 @@ test("built-in openai provider on cold start (initially empty store) preserves P
 	assert.deepEqual(store.openai.models.map((m) => m.id), ["gpt-remote-native"], "cold-start built-in catalog must not be overwritten");
 });
 
-test("removing a temporary runtime API key does not restore its models under the static credential, and env rotation invalidates store", async (t) => {
+test("removing a temporary runtime API key never exposes its catalog to the static account", async (t) => {
 	const h = await createRuntimeHarness(t);
-	const prevEnv = process.env.ROTATING_DISCOVERY_KEY;
-	process.env.ROTATING_DISCOVERY_KEY = "sk-env-v1";
-	t.after(() => {
-		if (prevEnv === undefined) delete process.env.ROTATING_DISCOVERY_KEY;
-		else process.env.ROTATING_DISCOVERY_KEY = prevEnv;
-	});
-
 	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
 		const auth = (init.headers as Record<string, string>).Authorization;
-		if (auth === "Bearer sk-temp-runtime") return Response.json({ data: [{ id: "runtime-only-model" }] });
-		if (auth === "Bearer sk-env-v1") return Response.json({ data: [{ id: "env-v1-model" }] });
-		return Response.json({ data: [{ id: "env-v2-model" }] });
+		return Response.json({ data: [{ id: auth === "Bearer sk-temp-b" ? "account-b-model" : "account-a-model" }] });
 	});
 
 	await h.configure({
 		foo: {
 			baseUrl: "https://api.example.com/v1",
 			api: "openai-completions",
-			apiKey: "$ROTATING_DISCOVERY_KEY",
+			apiKey: "sk-static-a",
 			discoverModels: true,
 		},
 	});
 	await h.start();
 	await h.runtime.refresh({ allowNetwork: true });
-	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["env-v1-model"]);
+	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["account-a-model"]);
 
-	// Set temporary runtime key -> discovers runtime-only-model in memory without clobbering stored env-v1-model.
-	await h.runtime.setRuntimeApiKey("foo", "sk-temp-runtime");
+	await h.runtime.setRuntimeApiKey("foo", "sk-temp-b");
 	await h.runtime.refresh({ providers: ["foo"], allowNetwork: true });
-	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["runtime-only-model"]);
+	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["account-b-model"]);
 
-	// Remove runtime key -> offline restore returns env-v1-model, NEVER runtime-only-model!
 	await h.runtime.removeRuntimeApiKey("foo");
-	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["env-v1-model"]);
-
-	// Rotate process.env.ROTATING_DISCOVERY_KEY -> old store entry is invalidated!
-	process.env.ROTATING_DISCOVERY_KEY = "sk-env-v2";
-	await h.start();
-	assert.deepEqual(h.runtime.getModels("foo"), [], "changed env var value must invalidate stored catalog");
-	await h.runtime.refresh({ allowNetwork: true });
-	assert.deepEqual(h.runtime.getModels("foo").map((m) => m.id), ["env-v2-model"]);
+	assert.equal(h.runtime.getModels("foo").some((m) => m.id === "account-b-model"), false, "account A must never see account B's catalog");
 });
 
-test("refresh command does not report false success when Pi skips online refresh or offline persist fails", async (t) => {
+test("refresh command does not report false success when Pi skips online refresh", async (t) => {
 	const h = await createRuntimeHarness(t);
 	await h.configure({
 		foo: {

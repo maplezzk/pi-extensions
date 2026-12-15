@@ -10,8 +10,8 @@ description: "配置与排查 models.json 的动态模型发现、缓存刷新�
 读取实际 Pi agent 目录中的：
 
 - `models.json`：provider 配置；
-- `auth.json`：持久化凭据（`api_key` / `oauth`，发现请求与 Pi 一致优先读取此处，再回落到 `models.json` 的 `apiKey`）；
-- `models-store.json`：Pi 原生模型持久化存储（由 `context.stored` / `context.publish({ persist })` 读写，配置指纹以 SHA-256 摘要保存在 `discoveryFingerprint`，不占用 `etag`/`lastModified` 且不落盘明文密钥）；
+- `auth.json`：持久化凭据（由 Pi 核心统一解析并经 `context.credential` 传入 `refreshModels`）；
+- `models-store.json`：Pi 原生模型持久化存储（由 `context.stored` / `context.publish({ persist })` 读写，配置指纹以 SHA-256 摘要保存在 `discoveryFingerprint`，不占用 `etag`/`lastModified`、不落盘明文密钥，也不随 OAuth token 刷新误失效）；
 - `models.json.discovery-bak`：交互配置写回前的备份。
 
 只处理带 `discoverModels: true` 的 provider。确认 `baseUrl`、`api`、可选 `modelsUrl` / `apiKey`、headers/compat 以及服务的模型列表响应。发现请求使用 `GET modelsUrl`（完整 URL，不追加 `/models`）；未配置或为空时使用 `GET {baseUrl}/models`。`modelsUrl` 仅影响发现和刷新，不改变聊天请求的 `baseUrl`；它会接收现有鉴权信息，须使用可信端点。
@@ -20,7 +20,7 @@ description: "配置与排查 models.json 的动态模型发现、缓存刷新�
 
 优先使用 `/config:model-discovery` 添加、删除或重新发现 provider；命令会备份并格式化重写 `models.json`，注释与原排版不会保留。手工修改时，provider 至少提供 `baseUrl`、`api`、`discoverModels: true`；修改后需要 `/reload`。
 
-发现请求的鉴权与 Pi 一致：优先 `context.credential` / `auth.json`（`api_key` 与 `oauth`），再回落到 `models.json` 的 `apiKey`。`api_key` 支持字面量、`$ENV_VAR` 或 `${ENV_VAR}`；扩展命令与无 `context.credential` 的直接调用遇到 `!command` 会跳过并警告（Pi 自身自动刷新由 Pi 核心解析凭据）。无鉴权本地服务（既无 `auth.json` 也无 `models.json` `apiKey`）不发送 `Authorization` header。运行期临时 key 仅在内存生效，不落盘到 `models-store.json`。不要把密钥写入 Skill、仓库或回复。
+发现请求的鉴权完全委托 Pi 核心在调用 `refreshModels` 前解析并传入 `context.credential`（涵盖运行期 key、`auth.json` 的 `api_key`/已注册 `oauth` 及自动刷新、以及 `models.json` 的 `$ENV_VAR` 与 `!command`）。按 Pi 规则，本地无鉴权服务应配置占位 `apiKey`（如 `"ollama"`）或通过 `/login` 接入刷新与 `/model` 列表。发现请求中的自定义 `headers` 支持字面量与 `$ENV_VAR` / `${ENV_VAR}` 插值（`!command` header 不会随发现请求发送）。不要把密钥写入 Skill、仓库或回复。
 
 ## 逐模型协议
 
@@ -37,5 +37,5 @@ description: "配置与排查 models.json 的动态模型发现、缓存刷新�
 ## 验证
 
 - `/config:model-discovery-refresh` 强制联网刷新并通过 Pi 的 `models-store.json` 持久化；旧命令名仅为兼容别名。
-- 交互/RPC 模式启动与打开 `/model` 会触发在线刷新（遵循 `context.signal` 取消信号）；离线启动（`pi --list-models`、`pi -p`、`PI_OFFLINE=1`）直接从 `models-store.json` 恢复。无 `apiKey` 的 provider 需通过 `/config:model-discovery` 或 `/config:model-discovery-refresh` 触发发现。
+- 交互/RPC 模式启动与打开 `/model` 会触发在线刷新（遵循 `context.signal` 取消信号）；离线启动（`pi --list-models`、`pi -p`、`PI_OFFLINE=1`）直接从 `models-store.json` 恢复。未配置鉴权的 provider 会被 Pi 跳过在线刷新（本地服务需配置占位 `apiKey` 或 `/login`）。
 - 逐个 provider 报告成功或失败。失败时保留已匹配的存储模型或 `models.json` 中手写的 `models` 作为显式离线回退，不把旧缓存或静态模型冒充本次发现成功。

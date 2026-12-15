@@ -141,12 +141,10 @@ test("auth.json api_key overrides unset $ENV_VAR in models.json across refreshMo
 	assert.equal(online.errors.size, 0);
 	assert.deepEqual(h.runtime.getModels("magpie").map((m) => m.id), ["magpie-model"]);
 
-	// Also works via /config:model-discovery-refresh with and without modelRegistry.
-	await h.runRefreshCommand({ withRegistry: true });
-	await h.runRefreshCommand({ withRegistry: false });
+	// Also works via /config:model-discovery-refresh through Pi's modelRegistry.
+	await h.runRefreshCommand();
 
 	assert.deepEqual(seenAuthHeaders, [
-		"Bearer sk-auth-json-secret",
 		"Bearer sk-auth-json-secret",
 		"Bearer sk-auth-json-secret",
 	]);
@@ -182,7 +180,7 @@ test("auth.json api_key works when models.json omits apiKey and makes models ava
 	assert.deepEqual((await h.runtime.getAvailable("gateway")).map((m) => m.id), ["auth-only-model"]);
 });
 
-test("auth.json api_key supports env interpolation and rejects !command without executing it", async (t) => {
+test("auth.json api_key env interpolation and !command are resolved natively by Pi Core", async (t) => {
 	const h = await createAuthHarness(t);
 	const prev = process.env.AUTH_JSON_INTERP_KEY;
 	process.env.AUTH_JSON_INTERP_KEY = "sk-from-process-env";
@@ -191,9 +189,9 @@ test("auth.json api_key supports env interpolation and rejects !command without 
 		else process.env.AUTH_JSON_INTERP_KEY = prev;
 	});
 
-	const seenHeaders: Array<Record<string, string>> = [];
-	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-		seenHeaders.push(init.headers as Record<string, string>);
+	const seenByUrl = new Map<string, Record<string, string>>();
+	t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+		seenByUrl.set(url, init.headers as Record<string, string>);
 		return Response.json({ data: [{ id: "m1" }] });
 	});
 
@@ -218,23 +216,39 @@ test("auth.json api_key supports env interpolation and rejects !command without 
 		},
 		cmdProvider: {
 			type: "api_key",
-			key: "!echo should-never-run",
+			key: "!echo sk-from-command",
 		},
 	});
 
 	await h.start();
-	const notices = await h.runRefreshCommand();
-	assert.equal(seenHeaders.length, 1);
-	assert.deepEqual(seenHeaders[0], {
+	await h.runRefreshCommand();
+	assert.deepEqual(seenByUrl.get("https://env.example.test/v1/models"), {
 		"X-Region": "ap-east",
 		Authorization: "Bearer sk-from-process-env",
 	});
+	assert.deepEqual(seenByUrl.get("https://cmd.example.test/v1/models"), {
+		Authorization: "Bearer sk-from-command",
+	});
 	assert.equal(h.runtime.getModels("envProvider")[0]?.id, "m1");
-	assert.deepEqual(h.runtime.getModels("cmdProvider"), []);
-	assert.ok(notices.some((n) => n.level === "warning" && n.message.includes("cmdProvider")));
+	assert.equal(h.runtime.getModels("cmdProvider")[0]?.id, "m1");
+
+	// Rotating credential-scoped env in auth.json invalidates the stored catalog offline.
+	await h.configureAuth({
+		envProvider: {
+			type: "api_key",
+			key: "${AUTH_JSON_INTERP_KEY}",
+			env: { CRED_REGION: "us-west" },
+		},
+		cmdProvider: {
+			type: "api_key",
+			key: "!echo sk-from-command",
+		},
+	});
+	await h.start();
+	assert.deepEqual(h.runtime.getModels("envProvider"), [], "changed credential env must invalidate stored catalog");
 });
 
-test("auth.json oauth access token is used in refresh command and direct refreshModels", async (t) => {
+test("oauth context.credential is used in refreshModels and token refresh preserves offline cache", async (t) => {
 	const h = await createAuthHarness(t);
 	const seenAuthHeaders: Array<string | undefined> = [];
 	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
@@ -246,7 +260,6 @@ test("auth.json oauth access token is used in refresh command and direct refresh
 		sso: {
 			baseUrl: "https://sso.example.test/v1",
 			api: "openai-completions",
-			apiKey: "$UNSET_SSO_FALLBACK",
 			discoverModels: true,
 		},
 	});
@@ -260,12 +273,8 @@ test("auth.json oauth access token is used in refresh command and direct refresh
 	});
 
 	await h.start();
-	await h.runRefreshCommand();
-	assert.deepEqual(seenAuthHeaders, ["Bearer oauth-access-token-123"]);
-	assert.deepEqual(h.runtime.getModels("sso").map((m) => m.id), ["oauth-model"]);
-
-	// Direct refreshModels with context.credential (as supplied by Pi after OAuth refresh).
 	const refreshModels = h.registrations.get("sso")!.refreshModels!;
+	let persisted: unknown;
 	const refreshed = await refreshModels({
 		allowNetwork: true,
 		credential: {
@@ -275,14 +284,38 @@ test("auth.json oauth access token is used in refresh command and direct refresh
 			expires: Date.now() + 7_200_000,
 		},
 		signal: new AbortController().signal,
-		publish: async () => true,
+		publish: async (pub) => {
+			persisted = pub.persist;
+			return true;
+		},
 	} as RefreshModelsContext);
 	assert.deepEqual(refreshed.map((m) => m.id), ["oauth-model"]);
-	assert.equal(seenAuthHeaders[1], "Bearer oauth-refreshed-access-999");
+	assert.deepEqual(seenAuthHeaders, ["Bearer oauth-refreshed-access-999"]);
+	assert.ok(persisted);
+	assert.equal(JSON.stringify(persisted).includes("oauth-refreshed-access-999"), false);
 
-	const rawStore = await readFile(h.storePath, "utf8");
-	assert.equal(rawStore.includes("oauth-access-token-123"), false);
-	assert.equal(rawStore.includes("oauth-refresh-token-456"), false);
+	// Rotating OAuth access token in auth.json must NOT invalidate offline stored catalog.
+	await h.configureAuth({
+		sso: {
+			type: "oauth",
+			access: "oauth-rotated-access-new",
+			refresh: "oauth-refresh-token-456",
+			expires: Date.now() + 10_800_000,
+		},
+	});
+	const restored = await refreshModels({
+		allowNetwork: false,
+		credential: {
+			type: "oauth",
+			access: "oauth-rotated-access-new",
+			refresh: "oauth-refresh-token-456",
+			expires: Date.now() + 10_800_000,
+		},
+		stored: persisted,
+		signal: new AbortController().signal,
+		publish: async () => true,
+	} as RefreshModelsContext);
+	assert.deepEqual(restored.map((m) => m.id), ["oauth-model"]);
 });
 
 test("falls back to models.json apiKey when auth.json has no entry for provider", async (t) => {
@@ -318,7 +351,7 @@ test("falls back to models.json apiKey when auth.json has no entry for provider"
 	assert.deepEqual(seenAuthHeaders, ["Bearer sk-models-json-env", "Bearer sk-models-json-env"]);
 });
 
-test("keyless local provider sends no Authorization header and works via refresh command and direct refreshModels", async (t) => {
+test("unauthenticated provider warns on refresh command; placeholder apiKey participates in Pi native refresh", async (t) => {
 	const h = await createAuthHarness(t);
 	const seenHeaders: Array<Record<string, string>> = [];
 	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
@@ -335,63 +368,26 @@ test("keyless local provider sends no Authorization header and works via refresh
 	});
 
 	await h.start();
+	const notices = await h.runRefreshCommand();
+	assert.equal(seenHeaders.length, 0);
+	assert.ok(notices.some((n) => n.level === "warning" && n.message.includes("0/1")));
+
+	// Following Pi's models.md convention: placeholder apiKey enables both discovery and /model availability.
+	await h.configureModels({
+		ollama: {
+			baseUrl: "http://127.0.0.1:11434/v1",
+			api: "openai-completions",
+			apiKey: "ollama",
+			discoverModels: true,
+		},
+	});
+	await h.start();
 	await h.runRefreshCommand();
 	assert.equal(seenHeaders.length, 1);
-	assert.equal("Authorization" in seenHeaders[0], false);
-	assert.deepEqual(h.runtime.getModels("ollama").map((m) => m.id), ["llama3.3"]);
-
-	const refreshModels = h.registrations.get("ollama")!.refreshModels!;
-	await refreshModels({
-		allowNetwork: true,
-		signal: new AbortController().signal,
-		publish: async () => true,
-	} as RefreshModelsContext);
-	assert.equal(seenHeaders.length, 2);
-	assert.equal("Authorization" in seenHeaders[1], false);
+	assert.deepEqual((await h.runtime.getAvailable("ollama")).map((m) => m.id), ["llama3.3"]);
 });
 
-test("shared modelsUrl with different auth.json credentials does not share requests and invalidates store on rotation", async (t) => {
-	const h = await createAuthHarness(t);
-	const seenAuthHeaders: Array<string | undefined> = [];
-	t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
-		const auth = (init.headers as Record<string, string>).Authorization;
-		seenAuthHeaders.push(auth);
-		const suffix = auth?.replace("Bearer ", "") ?? "none";
-		return Response.json({ data: [{ id: `model-${suffix}` }] });
-	});
-
-	const sharedUrl = "https://shared-gateway.example.test/v1/models";
-	await h.configureModels({
-		acctA: { baseUrl: "https://a.example.test/v1", modelsUrl: sharedUrl, api: "openai-completions", discoverModels: true },
-		acctB: { baseUrl: "https://b.example.test/v1", modelsUrl: sharedUrl, api: "openai-completions", discoverModels: true },
-		acctSame: { baseUrl: "https://c.example.test/v1", modelsUrl: sharedUrl, api: "openai-completions", discoverModels: true },
-	});
-	await h.configureAuth({
-		acctA: { type: "api_key", key: "token-a" },
-		acctB: { type: "api_key", key: "token-b" },
-		acctSame: { type: "api_key", key: "token-a" },
-	});
-
-	await h.start();
-	await h.runRefreshCommand();
-	// acctA and acctSame share token-a (1 request); acctB has token-b (2nd request).
-	assert.deepEqual(seenAuthHeaders, ["Bearer token-a", "Bearer token-b"]);
-	assert.deepEqual(h.runtime.getModels("acctA").map((m) => m.id), ["model-token-a"]);
-	assert.deepEqual(h.runtime.getModels("acctB").map((m) => m.id), ["model-token-b"]);
-	assert.deepEqual(h.runtime.getModels("acctSame").map((m) => m.id), ["model-token-a"]);
-
-	// Rotating acctA's auth.json key invalidates its stored entry in models-store.json.
-	await h.configureAuth({
-		acctA: { type: "api_key", key: "token-a-v2" },
-		acctB: { type: "api_key", key: "token-b" },
-		acctSame: { type: "api_key", key: "token-a" },
-	});
-	await h.start();
-	assert.deepEqual(h.runtime.getModels("acctA"), [], "rotated auth.json credential must invalidate stored entry");
-	assert.deepEqual(h.runtime.getModels("acctB").map((m) => m.id), ["model-token-b"], "unrelated provider stays cached");
-});
-
-test("PI_CODING_AGENT_DIR isolates auth.json reads across agent directories", async (t) => {
+test("PI_CODING_AGENT_DIR isolates models.json and auth.json reads across agent directories", async (t) => {
 	const dir1 = await mkdtemp(join(tmpdir(), "pi-models-discovery-dir1-"));
 	const dir2 = await mkdtemp(join(tmpdir(), "pi-models-discovery-dir2-"));
 	const previousDir = process.env.PI_CODING_AGENT_DIR;
@@ -424,20 +420,22 @@ test("PI_CODING_AGENT_DIR isolates auth.json reads across agent directories", as
 
 	for (const dir of [dir1, dir2]) {
 		process.env.PI_CODING_AGENT_DIR = dir;
-		const registrations = new Map<string, ProviderConfig>();
-		const pi = {
-			registerProvider: (id: string, config: ProviderConfig) => registrations.set(id, config),
+		const queued: Array<{ id: string; config: ProviderConfig }> = [];
+		await discoveryExtension({
+			registerProvider: (id: string, config: ProviderConfig) => queued.push({ id, config }),
 			unregisterProvider: () => {},
 			registerCommand: () => {},
 			registerEntryRenderer: () => {},
 			on: () => {},
-		} as unknown as ExtensionAPI;
-		await discoveryExtension(pi);
-		await registrations.get("isolated")!.refreshModels!({
-			allowNetwork: true,
-			signal: new AbortController().signal,
-			publish: async () => true,
-		} as RefreshModelsContext);
+		} as unknown as ExtensionAPI);
+		const rt = await ModelRuntime.create({
+			modelsPath: join(dir, "models.json"),
+			authPath: join(dir, "auth.json"),
+			modelsStorePath: join(dir, "models-store.json"),
+			refreshOnCreate: false,
+		});
+		for (const { id, config } of queued) rt.registerProvider(id, config);
+		await rt.refresh({ providers: ["isolated"], allowNetwork: true });
 	}
 
 	assert.deepEqual(seenAuthHeaders, ["Bearer sk-dir-1", "Bearer sk-dir-2"]);
