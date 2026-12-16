@@ -2,12 +2,13 @@
 
 `pi-gen-ui` 把 [json-render](https://json-render.dev) 的 JSON spec 渲染成 Pi 终端里的原生面板。模型用一份扁平的 spec 描述界面，扩展用真正的终端组件把它画在会话区里：表格、柱状图、迷你折线、提示块、时间线，以及可键盘操作的输入控件。
 
-两个工具：
+### 工具
 
 | 工具 | 作用 |
 | --- | --- |
 | `render_ui` | 渲染你自己写的 spec，元素树完全由你控制。 |
 | `compose_ui` | 把布局决策交给 TypeSafe 的决策模型（Jev），你只提供候选元素。需要 API key，见[组合](#组合可选)。 |
+| `judge_ui` | 按需使用 TypeSafe 验证明确的要求，可能产生费用。 |
 
 ## 它改变了什么
 
@@ -106,11 +107,17 @@
 
 `typesafe` 通道存在的原因：core 把 Vercel AI Gateway 的端点写死在代码里，且没有 base URL 选项。本包不去改 core，而是利用 core 自己的 `fetch` 注入点：把请求改写到 TypeSafe 端点、补上 TypeSafe 要求的 `model` 字段，再把 TypeSafe 的 `answers[].confidence` 和 `usage.input_tokens` 折回 core 期望的结构。TypeSafe 的端点和 core 用的是同一套 `{ state, questions }` 协议与 `choice` 问题类型，所以候选与提示词都不用改。
 
+## 按需验证
+
+仅在用户明确要求验证时调用 `judge_ui`。需启用扩展和组合功能，并配置 TypeSafe 直连（默认读取 `TYPESAFE_API_KEY`）。离线或仅使用网关时跳过验证。缺少密钥或验证失败时不要自动重试。
+
+提供 `requirements` 和 `artifact` 文本或有效的 `spec`。工具会把文本或渲染后的面板和要求发送到配置的端点，可能产生费用。每项要求的概率达到 0.7 即视为满足。模型优先级依次为显式 `model`、`composition.escalateModel`、`composition.model` 和服务商默认模型。
+
 ## 配置
 
 `<Pi agent 目录>/extensions/pi-gen-ui/config.json`（支持 `PI_CODING_AGENT_DIR`）：
 
-本包**默认禁用**：`render_ui` 和 `compose_ui` 都会被拒绝，直到用 `/config:gen-ui enable` 打开，或把 `enabled` 设为 `true`。
+本包**默认禁用**：三个工具都会拒绝执行，直到用 `/config:gen-ui enable` 打开，或把 `enabled` 设为 `true`。
 
 ```json
 {
@@ -121,6 +128,7 @@
     "enabled": true,
     "provider": "auto",
     "model": "",
+    "escalateModel": "",
     "apiKeyEnv": "",
     "endpoint": "",
     "timeoutMs": 10000
@@ -133,9 +141,10 @@
 | `enabled` | 关掉后 `render_ui` 不再渲染面板。默认 `false`，需手动开启。 |
 | `maxResultLines` | 工具结果在会话里最多画多少行，超出部分折叠成一行提示。 |
 | `interactiveView` | `auto` 只在 spec 含交互组件时开面板，`always` 总是开，`never` 从不打开；工具调用的 `interactive` 参数优先。 |
-| `composition.enabled` | 是否提供 `compose_ui`。 |
+| `composition.enabled` | 是否启用 `compose_ui` 和 `judge_ui`。 |
 | `composition.provider` | `auto`（默认）优先 TypeSafe，没有它的 key 才退回 gateway；`typesafe` / `gateway` 钉死某一种通道。 |
 | `composition.model` | evaluation model id。留空则用该通道的默认值：TypeSafe 是 `jev-latest`，gateway 是 `typesafe-ai/jev`。 |
+| `composition.escalateModel` | 布局为空或多个候选只生成一个元素时，换用另一个模型重试一次。留空关闭升级。 |
 | `composition.apiKeyEnv` | 存放 key 的环境变量名。留空则用该通道默认值（`TYPESAFE_API_KEY` 或 `AI_GATEWAY_API_KEY`）。 |
 | `composition.endpoint` | TypeSafe 端点覆盖。留空用 `https://api.typesafe.ai/v1/systemone`。 |
 | `composition.timeoutMs` | 单次评估超时。 |
@@ -145,10 +154,11 @@
 ```text
 /config:gen-ui                    打开配置面板
 /config:gen-ui status             打印当前生效的配置
-/config:gen-ui enable|disable     两个工具的总开关
+/config:gen-ui enable|disable     三个工具的总开关
 /config:gen-ui reset              恢复默认值
 /config:gen-ui provider <auto|typesafe|gateway>
 /config:gen-ui model <id>         填 default 恢复通道默认模型
+/config:gen-ui escalate <id|off>  设置升级模型或用 off 关闭
 /config:gen-ui composition <on|off>
 /config:gen-ui catalog            重新生成组件参考文件并打印路径
 /gen-ui                           别名
