@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { i18n } from "../src/i18n.ts";
 import { createJudgeUiTool } from "../src/judge-tool.ts";
 import { JUDGE_SATISFIED_THRESHOLD, judgeUi } from "../src/judge.ts";
 import { normalizeConfig } from "../src/config.ts";
@@ -138,7 +139,7 @@ test("invalid specs fail before any decision request", async () => {
     await assert.rejects(judgeUi({
       spec: invalid, requirements: ["title"], apiKey: "k", model: "m",
       endpoint: "https://example.test", fetchImpl: fakeDecisions({ requests }),
-    }), /valid.*spec/i);
+    }), { message: i18n.t("judgeInvalidSpec") });
   }
   assert.equal(requests.length, 0);
 });
@@ -149,21 +150,21 @@ test("judge_ui is opt-in and refuses unavailable transports without a request", 
   globalThis.fetch = fakeDecisions({ requests });
   try {
     for (const [enabled, compositionEnabled, provider, reason] of [
-      [false, true, "typesafe", /enabled/],
-      [true, false, "typesafe", /enabled/],
-      [true, true, "gateway", /direct transport/],
-      [true, true, "typesafe", /API key/],
+      [false, true, "typesafe", "judgeDisabled"],
+      [true, false, "typesafe", "judgeDisabled"],
+      [true, true, "gateway", "judgeUnsupportedProvider"],
+      [true, true, "typesafe", "judgeMissingKey"],
     ] as const) {
       const config = normalizeConfig({
         enabled, composition: { enabled: compositionEnabled, provider, apiKeyEnv: "PI_GEN_UI_ABSENT_TEST_KEY" },
       });
       const tool = createJudgeUiTool({ getConfig: () => config });
       const guidance = tool.promptGuidelines?.join(" ") ?? "";
-      assert.match(guidance, /explicitly requests/);
-      assert.match(guidance, /do not retry/i);
+      assert.match(guidance, /explicitly requests|用户明确要求/);
+      assert.match(guidance, /do not retry|不要重试/i);
       const result = await tool.execute("check", { artifact: "x", requirements: ["title"] }, undefined, undefined, {} as never);
       assert.match(result.details.error ?? "", /^judge_ui/);
-      assert.match(result.details.error ?? "", reason);
+      assert.equal(result.details.error, i18n.t(reason));
     }
     assert.equal(requests.length, 0);
   } finally {

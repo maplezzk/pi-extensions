@@ -336,8 +336,8 @@
     "en-US": "On explicit request, send UI text and requirements to TypeSafe for a probability per requirement. Charges may apply."
   },
   "judgeToolSnippet": {
-    "zh-CN": "用决策模型逐条判断 UI 是否满足要求。",
-    "en-US": "Judge a UI against requirements with decision-model probabilities."
+    "zh-CN": "仅在用户明确要求时使用 TypeSafe 逐条验证 UI。",
+    "en-US": "Verify UI requirements with TypeSafe only on explicit request."
   },
   "judgeGuideline": {
     "zh-CN": "仅在用户明确要求验证 UI 且已配置 TypeSafe 直连时调用 judge_ui。界面内容和要求会发送至可能收费的服务。渲染或组合后不要自动调用。缺少凭据或检查失败时不要重试。",
