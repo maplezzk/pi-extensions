@@ -56,7 +56,7 @@ test("judgeUi renders a spec to text and turns noul answers into verdicts", asyn
   assert.ok(outcome.requirements[1]!.probability < JUDGE_SATISFIED_THRESHOLD);
 });
 
-test("judgeUi rejects missing requirements, artifact, or answers", async () => {
+test("judgeUi rejects missing requirements or UI input", async () => {
   await assert.rejects(
     () =>
       judgeUi({
@@ -78,6 +78,10 @@ test("judgeUi rejects missing requirements, artifact, or answers", async () => {
       }),
     /Provide either artifact text or a spec/,
   );
+});
+
+test("a failed decision makes exactly one request even when the server returns 500", async () => {
+  const requests: unknown[] = [];
   await assert.rejects(
     () =>
       judgeUi({
@@ -86,10 +90,11 @@ test("judgeUi rejects missing requirements, artifact, or answers", async () => {
         apiKey: "k",
         model: "m",
         endpoint: "https://example.test/decisions",
-        fetchImpl: fakeDecisions({ status: 500 }),
+        fetchImpl: fakeDecisions({ status: 500, requests }),
       }),
     /Decision request failed \(HTTP 500\)/,
   );
+  assert.equal(requests.length, 1);
 });
 
 test("judge_ui tool uses the escalation model without requiring the experimental composer", async () => {
