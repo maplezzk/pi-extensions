@@ -163,3 +163,16 @@ test("the escalation row keeps its explicit off value and the stored model", () 
 	const custom = buildSettingItems(customConfig(), MODELS).find((item) => item.id === PANEL_FIELD.escalateModel);
 	assert.equal(custom?.currentValue, "pplx-decider-latest");
 });
+
+test("both model rows can restore the custom value offered when the panel opened", () => {
+	const initial = customConfig();
+	for (const field of [PANEL_FIELD.model, PANEL_FIELD.escalateModel]) {
+		const row = buildSettingItems(initial, MODELS)[PANEL_FIELD_IDS.indexOf(field)]!;
+		const reset = field === PANEL_FIELD.model ? i18n.t("configModelChannelDefault") : i18n.t("configEscalateOff");
+		const changed = applyPanelChange(initial, field, reset, MODELS);
+		assert.ok(changed);
+		const restored = applyPanelChange(changed, field, row.currentValue, MODELS, initial);
+		assert.deepEqual(restored, initial);
+		assert.equal(applyPanelChange(changed, field, "never-offered", MODELS, initial), undefined);
+	}
+});

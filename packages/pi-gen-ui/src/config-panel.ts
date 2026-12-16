@@ -225,6 +225,17 @@ const PANEL_FIELDS: readonly PanelField[] = [
 export const PANEL_FIELD_IDS: readonly string[] = PANEL_FIELDS.map((field) => field.id);
 
 /** Candidate list of one field; text fields have none. */
+function offeredOptions(id: PanelFieldId, models: readonly ModelRef[], initial: JsonRenderConfig): PanelOption[] {
+	const options = fieldOptions(id, models);
+	if (id === PANEL_FIELD.model || id === PANEL_FIELD.escalateModel) {
+		const stored = readField(initial, id);
+		if (stored && !options.some((option) => option.value === stored)) {
+			options.push({ label: stored, value: stored });
+		}
+	}
+	return options;
+}
+
 function fieldOptions(id: PanelFieldId, models: readonly ModelRef[]): PanelOption[] {
 	switch (id) {
 		case PANEL_FIELD.enabled:
@@ -413,15 +424,8 @@ export function buildSettingItems(
 	return PANEL_FIELDS.map((field) => {
 		const label = i18n.t(field.labelKey);
 		const description = i18n.t(field.descriptionKey);
-		const options = fieldOptions(field.id, models);
+		const options = offeredOptions(field.id, models, config);
 		const stored = readField(config, field.id);
-		if (
-			(field.id === PANEL_FIELD.model || field.id === PANEL_FIELD.escalateModel) &&
-			stored &&
-			!options.some((option) => option.value === stored)
-		) {
-			options.push({ label: stored, value: stored });
-		}
 		const currentValue =
 			field.kind === "text"
 				? stored || i18n.t("configValueUnset")
@@ -469,19 +473,12 @@ export function applyPanelChange(
 	id: string,
 	value: string,
 	models: readonly ModelRef[] = [],
+	initial: JsonRenderConfig = config,
 ): JsonRenderConfig | undefined {
 	const field = PANEL_FIELDS.find((candidate) => candidate.id === id);
 	if (!field) return undefined;
 	if (field.kind === "text") return normalizeConfig(writeField(config, field.id, value));
-	const options = fieldOptions(field.id, models);
-	const currentStored = readField(config, field.id);
-	if (
-		(field.id === PANEL_FIELD.model || field.id === PANEL_FIELD.escalateModel) &&
-		currentStored &&
-		!options.some((option) => option.value === currentStored)
-	) {
-		options.push({ label: currentStored, value: currentStored });
-	}
+	const options = offeredOptions(field.id, models, initial);
 	const stored = optionValueFromLabel(options, value);
 	if (stored === undefined) return undefined;
 	return normalizeConfig(writeField(config, field.id, stored));
@@ -506,12 +503,15 @@ export async function openConfigPanel(
 		const container = new Container();
 		container.addChild(new Text(theme.fg("accent", theme.bold(i18n.t("configMenuTitle"))), 1, 1));
 
+		// Decode labels against the same choices the submenu offered, while editing live settings.
+		const initial = handlers.getConfig();
+		const models = [...handlers.getModels()];
 		const settingsList = new SettingsList(
-			buildSettingItems(handlers.getConfig(), handlers.getModels()),
+			buildSettingItems(initial, models),
 			PANEL_FIELDS.length,
 			getSettingsListTheme(),
 			(id, newValue) => {
-				const next = applyPanelChange(handlers.getConfig(), id, newValue, handlers.getModels());
+				const next = applyPanelChange(handlers.getConfig(), id, newValue, models, initial);
 				if (next) handlers.onChange(next);
 			},
 			() => done(undefined),
