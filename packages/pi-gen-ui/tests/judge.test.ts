@@ -163,7 +163,7 @@ test("judge_ui is opt-in and refuses unavailable transports without a request", 
       assert.match(guidance, /explicitly requests|用户明确要求/);
       assert.match(guidance, /do not retry|不要重试/i);
       const result = await tool.execute("check", { artifact: "x", requirements: ["title"] }, undefined, undefined, {} as never);
-      assert.match(result.details.error ?? "", /^judge_ui/);
+      assert.match(result.details.error ?? "", /\bjudge_ui\b/);
       assert.equal(result.details.error, i18n.t(reason));
     }
     assert.equal(requests.length, 0);
