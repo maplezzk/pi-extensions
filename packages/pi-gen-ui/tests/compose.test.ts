@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   composeSpec,
   composeSpecEscalating,
+  isHollowSpec,
   compositionAvailability,
   coreSupportsComposition,
   resolveComposition,
@@ -426,4 +427,9 @@ test("composeSpecEscalating retries a hollow first pass on the next model", asyn
   assert.ok(complete.spec && Object.keys(complete.spec.elements).length > 1, "expected a non-hollow tree");
   assert.ok(requests.some((request) => request.model === "pplx-decider-flash-latest"));
   assert.ok(requests.some((request) => request.model === "pplx-decider-latest"));
+});
+
+test("a single candidate still needs a nonempty composition", () => {
+  assert.equal(isHollowSpec({ root: "missing", elements: {} }, 1), true);
+  assert.equal(isHollowSpec({ root: "a", elements: { a: boxCandidate.element } }, 1), false);
 });

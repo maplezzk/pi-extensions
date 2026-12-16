@@ -343,7 +343,7 @@ export async function* composeSpec(options: ComposeSpecOptions): AsyncGenerator<
 export function isHollowSpec(spec: Spec | null | undefined, candidateCount: number): boolean {
   if (!spec) return true;
   const elements = Object.keys((spec.elements ?? {}) as Record<string, unknown>).length;
-  return candidateCount > 1 && elements < 2;
+  return elements === 0 || (candidateCount > 1 && elements < 2);
 }
 
 /**
