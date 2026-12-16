@@ -88,8 +88,8 @@
     "en-US": "Plugin enabled"
   },
   "configDescEnabled": {
-    "zh-CN": "关闭后 render_ui 与 compose_ui 都不再工作；渲染和组合都会拒绝执行。",
-    "en-US": "When off, neither render_ui nor compose_ui runs: rendering and composition are both refused."
+    "zh-CN": "关闭后会禁用 render_ui、compose_ui 和 judge_ui。",
+    "en-US": "Turning this off disables render_ui, compose_ui and judge_ui."
   },
   "configLabelInteractiveView": {
     "zh-CN": "交互面板",
@@ -112,8 +112,8 @@
     "en-US": "Composition (compose_ui)"
   },
   "configDescCompositionEnabled": {
-    "zh-CN": "由决策模型从候选元素里挑拣组合；关闭后 compose_ui 会拒绝执行，render_ui 不受影响。",
-    "en-US": "Let the decision model select and arrange candidates; when off, compose_ui refuses to run and render_ui is unaffected."
+    "zh-CN": "由决策模型从候选元素里挑拣组合；关闭后 compose_ui 和 judge_ui 会拒绝执行，render_ui 不受影响。",
+    "en-US": "Let the decision model select and arrange candidates; when off, compose_ui and judge_ui refuse to run and render_ui is unaffected."
   },
   "configLabelProvider": {
     "zh-CN": "组合通道",
@@ -168,8 +168,8 @@
     "en-US": "pi-gen-ui enabled"
   },
   "disabled": {
-    "zh-CN": "pi-gen-ui 已禁用；render_ui 与 compose_ui 立即停止工作",
-    "en-US": "pi-gen-ui disabled; render_ui and compose_ui stop working immediately"
+    "zh-CN": "pi-gen-ui 已禁用。render_ui、compose_ui 和 judge_ui 均不可用。",
+    "en-US": "pi-gen-ui disabled. render_ui, compose_ui and judge_ui are unavailable."
   },
   "providerSet": {
     "zh-CN": "组合通道已设为 {provider}",
@@ -332,16 +332,16 @@
     "en-US": " (escalated from {models} after a hollow tree)"
   },
   "judgeToolDescription": {
-    "zh-CN": "用决策模型的是/否（noul）概率判断题给 UI 是否满足每条要求；共享 compose_ui 的传输和凭据。",
-    "en-US": "Score whether a UI satisfies each requirement with the decision model's noul probabilities; shares compose_ui's transport and credentials."
+    "zh-CN": "仅按明确请求将界面文本和要求发送到 TypeSafe，获取各项要求的满足概率。可能产生费用。",
+    "en-US": "On explicit request, send UI text and requirements to TypeSafe for a probability per requirement. Charges may apply."
   },
   "judgeToolSnippet": {
     "zh-CN": "用决策模型逐条判断 UI 是否满足要求。",
     "en-US": "Judge a UI against requirements with decision-model probabilities."
   },
   "judgeGuideline": {
-    "zh-CN": "在 compose_ui 或 render_ui 之后，用具体、可观察的要求调用 judge_ui 检查结果；默认使用升级模型（若设置）。",
-    "en-US": "After compose_ui or render_ui, call judge_ui with concrete observable requirements to check the result; it defaults to the escalation model when set."
+    "zh-CN": "仅在用户明确要求验证 UI 且已配置 TypeSafe 直连时调用 judge_ui。界面内容和要求会发送至可能收费的服务。渲染或组合后不要自动调用。缺少凭据或检查失败时不要重试。",
+    "en-US": "Use judge_ui only when the user explicitly requests UI verification and direct TypeSafe access is configured. It sends UI content and requirements to a potentially paid service. Never call it automatically after rendering or composing. Do not retry if credentials are missing or the check fails."
   },
   "judgeSummary": {
     "zh-CN": "UI 判定（{model}）：{satisfied}/{total} 条要求满足。",
@@ -362,5 +362,17 @@
   "judgeFailed": {
     "zh-CN": "UI 判定失败：{error}",
     "en-US": "UI judgement failed: {error}"
+  },
+  "judgeDisabled": {
+    "zh-CN": "使用 judge_ui 需要启用 pi-gen-ui 和组合功能。",
+    "en-US": "judge_ui requires pi-gen-ui and composition to be enabled."
+  },
+  "judgeMissingKey": {
+    "zh-CN": "judge_ui 需要 TypeSafe API 密钥。缺少密钥时不要重试。",
+    "en-US": "judge_ui requires a TypeSafe API key. Do not retry without credentials."
+  },
+  "judgeInvalidSpec": {
+    "zh-CN": "请提供可渲染出非空文本的有效 UI 规范。",
+    "en-US": "Provide a valid UI spec that renders nonempty text."
   }
 }

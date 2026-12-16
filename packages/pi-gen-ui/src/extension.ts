@@ -102,7 +102,7 @@ function errorText(error: unknown): string {
 }
 
 /**
- * Register the render_ui tool, the optional compose_ui tool, and the configuration command.
+ * Register render_ui, judge_ui, optional compose_ui, and the configuration command.
  *
  * Whether the installed `@json-render/core` still exports the experimental composer is the one
  * gate that cannot change while the session runs, so it alone decides registration. Every other
@@ -129,7 +129,7 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
   if (coreSupports) {
     pi.registerTool(createComposeUiTool({ getConfig: () => config, getAvailability: availability }));
   }
-  pi.registerTool(createJudgeUiTool({ getConfig: () => config, getAvailability: availability }));
+  pi.registerTool(createJudgeUiTool({ getConfig: () => config }));
 
   pi.on("session_start", (_event, ctx) => {
     if (configError !== undefined) {

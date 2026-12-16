@@ -91,7 +91,7 @@ test("judgeUi rejects missing requirements, artifact, or answers", async () => {
   );
 });
 
-test("judge_ui tool uses the escalation model and shares the composition availability gate", async () => {
+test("judge_ui tool uses the escalation model without requiring the experimental composer", async () => {
   const config = normalizeConfig({
     enabled: true,
     composition: {
@@ -105,7 +105,6 @@ test("judge_ui tool uses the escalation model and shares the composition availab
   });
   const tool = createJudgeUiTool({
     getConfig: () => config,
-    getAvailability: () => ({ available: true }),
   });
   process.env.JUDGE_TEST_KEY = "k";
   const originalFetch = globalThis.fetch;
@@ -126,5 +125,48 @@ test("judge_ui tool uses the escalation model and shares the composition availab
   } finally {
     globalThis.fetch = originalFetch;
     delete process.env.JUDGE_TEST_KEY;
+  }
+});
+
+test("invalid specs fail before any decision request", async () => {
+  const requests: unknown[] = [];
+  for (const invalid of [
+    42, {}, { root: "missing", elements: {} }, { root: "a", elements: { a: null } },
+    { root: "a", elements: { a: { type: "Text", props: { text: "  " }, children: [] } } },
+    { root: "a", elements: { a: { type: "Box", props: {}, children: ["missing"] } } },
+  ]) {
+    await assert.rejects(judgeUi({
+      spec: invalid, requirements: ["title"], apiKey: "k", model: "m",
+      endpoint: "https://example.test", fetchImpl: fakeDecisions({ requests }),
+    }), /valid.*spec/i);
+  }
+  assert.equal(requests.length, 0);
+});
+
+test("judge_ui is opt-in and refuses unavailable transports without a request", async () => {
+  const requests: unknown[] = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = fakeDecisions({ requests });
+  try {
+    for (const [enabled, compositionEnabled, provider, reason] of [
+      [false, true, "typesafe", /enabled/],
+      [true, false, "typesafe", /enabled/],
+      [true, true, "gateway", /direct transport/],
+      [true, true, "typesafe", /API key/],
+    ] as const) {
+      const config = normalizeConfig({
+        enabled, composition: { enabled: compositionEnabled, provider, apiKeyEnv: "PI_GEN_UI_ABSENT_TEST_KEY" },
+      });
+      const tool = createJudgeUiTool({ getConfig: () => config });
+      const guidance = tool.promptGuidelines?.join(" ") ?? "";
+      assert.match(guidance, /explicitly requests/);
+      assert.match(guidance, /do not retry/i);
+      const result = await tool.execute("check", { artifact: "x", requirements: ["title"] }, undefined, undefined, {} as never);
+      assert.match(result.details.error ?? "", /^judge_ui/);
+      assert.match(result.details.error ?? "", reason);
+    }
+    assert.equal(requests.length, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
   }
 });

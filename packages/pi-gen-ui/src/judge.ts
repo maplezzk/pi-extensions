@@ -1,4 +1,6 @@
-import type { Spec } from "@json-render/core";
+import { validateSpec, type Spec } from "@json-render/core";
+import { i18n } from "./i18n.ts";
+import { piCatalog } from "./pi-catalog.ts";
 import { stripAnsi } from "./ansi.ts";
 import { SpecView } from "./view.ts";
 
@@ -25,7 +27,7 @@ export interface JudgeOptions {
   /** Rendered screen/spec text; used when no spec is supplied. */
   artifact?: string;
   /** Spec to render to text before judging. */
-  spec?: Spec;
+  spec?: unknown;
   /** Requirements the UI must satisfy. */
   requirements: readonly string[];
   apiKey: string;
@@ -37,19 +39,29 @@ export interface JudgeOptions {
 }
 
 /** Render a spec to plain text suitable for judging. */
-export function renderSpecForJudge(spec: Spec, width = 80): string {
-  return new SpecView({ spec })
-    .render(width)
-    .map(stripAnsi)
-    .join("\n")
-    .trim();
+export function renderSpecForJudge(spec: unknown, width = 80): string {
+  const invalid = () => new Error(i18n.t("judgeInvalidSpec"));
+  let text: string;
+  try {
+    const parsed = piCatalog.validate(spec);
+    if (!parsed.success || !parsed.data) throw invalid();
+    // Optional bindings such as slots are inferred as unknown by the Pi catalog.
+    const panel = parsed.data as Spec;
+    if (!validateSpec(panel).valid) throw invalid();
+    text = new SpecView({ spec: panel }).render(width).map(stripAnsi).join("\n").trim();
+  } catch {
+    // Bad bindings can also fail during rendering. Never send partial UI text.
+    throw invalid();
+  }
+  if (!text) throw invalid();
+  return text;
 }
 
 /** Choose the artifact text from an explicit artifact or a rendered spec. */
 function resolveArtifact(options: JudgeOptions): string {
+  if (options.spec !== undefined) return renderSpecForJudge(options.spec);
   const artifact = options.artifact?.trim();
   if (artifact) return artifact;
-  if (options.spec) return renderSpecForJudge(options.spec);
   throw new Error("Provide either artifact text or a spec to judge.");
 }
 

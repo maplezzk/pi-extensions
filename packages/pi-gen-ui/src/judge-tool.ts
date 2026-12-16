@@ -1,8 +1,7 @@
 import { defineTool, type ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
-import type { Spec } from "@json-render/core";
 import { Type } from "typebox";
-import { resolveComposition, type CompositionAvailability } from "./compose.ts";
+import { resolveComposition } from "./compose.ts";
 import type { JsonRenderConfig } from "./config.ts";
 import { i18n } from "./i18n.ts";
 import { judgeUi, type JudgeRequirementVerdict } from "./judge.ts";
@@ -33,7 +32,6 @@ export interface JudgeUiDetails {
 /** Options for the judge tool factory. */
 export interface JudgeUiToolOptions {
   getConfig(): JsonRenderConfig;
-  getAvailability(): CompositionAvailability;
 }
 
 /** Build the `judge_ui` tool, sharing the composition transport and key. */
@@ -53,14 +51,8 @@ export function createJudgeUiTool(
       details: JudgeUiDetails;
     }> {
       const config = options.getConfig();
-      if (!config.enabled) return { content: [{ type: "text", text: i18n.t("toolDisabled") }], details: { error: i18n.t("toolDisabled") } };
-      const availability = options.getAvailability();
-      if (!availability.available) {
-        const text = availability.reason === "disabled"
-          ? i18n.t("composeDisabled")
-          : availability.reason === "unsupportedCore"
-            ? i18n.t("composeUnsupportedCore")
-            : i18n.t("composeMissingKey", { provider: config.composition.provider });
+      if (!config.enabled || !config.composition.enabled) {
+        const text = i18n.t("judgeDisabled");
         return { content: [{ type: "text", text }], details: { error: text } };
       }
       if (!Array.isArray(params.requirements) || params.requirements.length === 0) {
@@ -68,15 +60,15 @@ export function createJudgeUiTool(
         return { content: [{ type: "text", text }], details: { error: text } };
       }
       const resolved = resolveComposition({ config });
-      if (!resolved) {
-        const text = i18n.t("composeMissingKey", { provider: config.composition.provider });
+      if (!resolved && config.composition.provider !== "gateway") {
+        const text = i18n.t("judgeMissingKey");
         return { content: [{ type: "text", text }], details: { error: text } };
       }
-      if (resolved.provider !== "typesafe") {
+      if (resolved?.provider !== "typesafe") {
         const text = i18n.t("judgeUnsupportedProvider");
         return { content: [{ type: "text", text }], details: { error: text } };
       }
-      if (!params.artifact?.trim() && !params.spec) {
+      if (!params.artifact?.trim() && params.spec === undefined) {
         const text = i18n.t("judgeMissingInput");
         return { content: [{ type: "text", text }], details: { error: text } };
       }
@@ -85,7 +77,7 @@ export function createJudgeUiTool(
         const outcome = await judgeUi({
           requirements: params.requirements,
           ...(params.artifact === undefined ? {} : { artifact: params.artifact }),
-          ...(params.spec === undefined ? {} : { spec: params.spec as Spec }),
+          ...(params.spec === undefined ? {} : { spec: params.spec }),
           apiKey: resolved.apiKey,
           model,
           endpoint: resolved.endpoint ?? TYPESAFE_ENDPOINT,
