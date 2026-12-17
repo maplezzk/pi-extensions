@@ -55,6 +55,8 @@ Or run `/config:session-tools force 0.9`; use `/config:session-tools force off` 
 
 After each completed assistant tool batch, the extension checks context usage. At the forced threshold it aborts the current agent loop before another model turn, saves the active tool set, and permits only `session_log` and `session_squash`. Other tool calls are blocked. If the agent stops without squashing, another forced turn starts automatically. The restriction remains until `session_squash` succeeds, then the previous tools are restored and work continues from the summary. Already-running tools are allowed to finish so file mutations are not interrupted halfway.
 
+Before restricting tools, the extension records the active tool names on the current session branch. Reopening that branch keeps an unfinished forced squash in effect. A successful squash or explicitly disabling forced mode restores the previous selection. An error lists any tools unavailable in the current process; the extension does not enable substitutes. Older sessions without a checkpoint are not retroactively modified.
+
 ## Localization
 
 All user-facing text is provided in `zh-CN` and `en-US` through `pi-extensions-i18n`.

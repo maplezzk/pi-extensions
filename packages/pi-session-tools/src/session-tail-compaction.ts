@@ -428,6 +428,37 @@ type ForceSquashState = {
   attempt: number;
 };
 
+// Pi 会把 setActiveTools 的增量写入历史，恢复会话时也会重放。
+// 在收窄工具之前留下分支内的恢复点，不能只依赖易失的 forceState。
+const FORCE_CHECKPOINT = "session-squash-force-tools";
+
+type ForceCheckpoint = Pick<ForceSquashState, "previousActiveTools" | "tokens" | "threshold"> & {
+  released: boolean;
+};
+
+function isToolChange(entry: SessionEntry): boolean {
+  return entry.type === "message" && isRuntimeSystemMessage(entry.message)
+    && ("toolsAdded" in entry.message || "toolsRemoved" in entry.message);
+}
+
+function readForceCheckpoint(branch: SessionEntry[]): ForceCheckpoint | null {
+  let hasNewerLoadout = false;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i];
+    if (isToolChange(entry)) hasNewerLoadout = true;
+    if (entry.type !== "custom" || entry.customType !== FORCE_CHECKPOINT) continue;
+    const data = entry.data as Partial<ForceCheckpoint> | undefined;
+    if (!data || !Array.isArray(data.previousActiveTools)
+      || !data.previousActiveTools.every(name => typeof name === "string")
+      || typeof data.tokens !== "number" || typeof data.threshold !== "number"
+      || typeof data.released !== "boolean") return null;
+    // Pi 已经写入新的工具选择后，不能再用旧的解除记录覆盖它。
+    if (data.released && hasNewerLoadout) return null;
+    return data as ForceCheckpoint;
+  }
+  return null;
+}
+
 let pending: PendingTailCompaction | null = null;
 
 /** 构造 Pi 工具的纯文本结果，并按需标记业务错误。 */
@@ -449,11 +480,48 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
   // 摘要消息默认收起为一行，Ctrl+O 展开；否则长快照会把压缩前的最后一条回答顶出屏幕。
   registerSquashMessageRenderer(pi);
 
-  /** 退出强制模式并恢复进入前的活动工具集合。 */
-  function restoreToolsAfterForce(): void {
-    if (!forceState) return;
-    pi.setActiveTools(forceState.previousActiveTools);
+  function saveCheckpoint(state: ForceSquashState, released: boolean): void {
+    const { previousActiveTools, tokens, threshold } = state;
+    pi.appendEntry(FORCE_CHECKPOINT, { previousActiveTools, tokens, threshold, released } satisfies ForceCheckpoint);
+  }
+
+  function restoreTools(ctx: ExtensionContext, names: string[]): void {
+    pi.setActiveTools(names);
+    const active = new Set(pi.getActiveTools());
+    const missing = names.filter(name => !active.has(name));
+    if (missing.length) {
+      notifySession(ctx, i18n.t("forceRestoreIncomplete", { tools: missing.join(", ") }), "error");
+    }
+  }
+
+  function restoreToolsAfterForce(ctx: ExtensionContext): void {
+    const state = forceState;
     forceState = null;
+    if (!state || state.sessionId !== ctx.sessionManager.getSessionId()) return;
+    // next-user 可能在 Pi 写入下一条工具增量前退出。若锚点保留了限制，记录解除状态。
+    if (readForceCheckpoint(ctx.sessionManager.getBranch())?.released === false) saveCheckpoint(state, true);
+    restoreTools(ctx, state.previousActiveTools);
+  }
+
+  function resumeForceMode(ctx: ExtensionContext): void {
+    const previous = forceState;
+    forceState = null;
+    const branch = ctx.sessionManager.getBranch();
+    const saved = readForceCheckpoint(branch);
+    if (!saved || saved.released) {
+      // 旧版 Pi 切换分支只换消息，不重放工具；离开强制分支时解除遗留限制。
+      // 新版分支若已声明工具选择，则以 Pi 的重放结果为准。
+      const names = saved?.previousActiveTools ??
+        (previous?.sessionId === ctx.sessionManager.getSessionId() && !branch.some(isToolChange)
+          ? previous.previousActiveTools : undefined);
+      if (names && pi.getActiveTools().every(name => FORCE_ALLOWED_TOOL_SET.has(name))) {
+        restoreTools(ctx, names);
+      }
+      return;
+    }
+    forceState = { ...saved, sessionId: ctx.sessionManager.getSessionId(), attempt: 0 };
+    if (forceSquashRatio === null) restoreToolsAfterForce(ctx);
+    else pi.setActiveTools([...FORCE_ALLOWED_TOOLS]);
   }
 
   /** 在 agent 已停止后投递强制压缩任务；未压缩时会再次调用。 */
@@ -497,6 +565,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
       threshold,
       attempt: 0,
     };
+    saveCheckpoint(forceState, false);
     pi.setActiveTools([...FORCE_ALLOWED_TOOLS]);
     notifySession(
       ctx,
@@ -636,7 +705,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
     if (!pending) {
       if (forceState) {
         if (forceState.sessionId !== ctx.sessionManager.getSessionId()) {
-          restoreToolsAfterForce();
+          forceState = null;
           notifySession(ctx, i18n.t("forceSwitched"), "warning");
           return;
         }
@@ -649,7 +718,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
 
     if (pending.sessionId !== ctx.sessionManager.getSessionId()) {
       pending = null;
-      restoreToolsAfterForce();
+      restoreToolsAfterForce(ctx);
       notifySession(ctx, i18n.t("switched"), "warning");
       return;
     }
@@ -705,7 +774,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
 
       // sendMessage 同时把 summary 追加到 AgentSession 内存和当前新 leaf。
       // 已完成且等待用户的新阶段只保存快照，不额外触发一轮旧任务回复。
-      restoreToolsAfterForce();
+      restoreToolsAfterForce(ctx);
       pi.sendMessage(
         {
           customType: SESSION_SQUASH_TYPE,
@@ -765,7 +834,8 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", () => {
-    restoreToolsAfterForce();
+    // 进程退出不是压缩成功；保留未完成的恢复点供下一次启动使用。
+    forceState = null;
     capturedSystemMessages = null;
   });
 
@@ -857,8 +927,11 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
     };
   });
 
+  pi.on("session_tree", (_event, ctx) => resumeForceMode(ctx));
+
   // 加载期通知（如配置解析失败）延迟到首个 session 开始时统一发送。
   pi.on("session_start", async (_event, ctx) => {
+    resumeForceMode(ctx);
     for (const notice of pendingNotices.splice(0)) {
       notifySession(ctx, notice.text, notice.level);
     }
@@ -868,7 +941,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
     pi.registerCommand(name, {
       description: i18n.t("configCommandDescription"),
       handler: (args, ctx) =>
-        handleConfigCommand(args, ctx, restoreToolsAfterForce),
+        handleConfigCommand(args, ctx, () => restoreToolsAfterForce(ctx)),
     });
   }
 }

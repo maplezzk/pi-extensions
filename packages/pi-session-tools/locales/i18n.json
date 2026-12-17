@@ -119,9 +119,13 @@
     "zh-CN": "强制压缩期间禁止调用 {tool}；只能调用 session_log 和 session_squash。",
     "en-US": "Tool {tool} is blocked during forced squash; only session_log and session_squash are allowed."
   },
+  "forceRestoreIncomplete": {
+    "zh-CN": "强制压缩结束，但以下工具未能恢复：{tools}。请检查当前会话加载的扩展和工具权限。",
+    "en-US": "Forced squash ended, but these tools could not be restored: {tools}. Check the current session's extensions and tool permissions."
+  },
   "forceSwitched": {
-    "zh-CN": "会话已切换，原会话的强制压缩模式已取消并恢复工具。",
-    "en-US": "The session changed; forced squash for the previous session was cancelled and tools were restored."
+    "zh-CN": "会话已切换，原会话的强制压缩将在返回原分支后继续。",
+    "en-US": "The session changed. Forced squash will resume when you return to the original branch."
   },
   "forceConfigInvalid": {
     "zh-CN": "配置 {path} 中的强制压缩比例无效；必须是 0 到 1 的 JSON 数字，强制压缩保持关闭。",
