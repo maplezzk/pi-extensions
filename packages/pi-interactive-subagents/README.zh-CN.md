@@ -66,9 +66,11 @@ zellij --session pi   # 然后运行 pi
 }
 ```
 
-`herdrMode` 支持 `split`（默认，兼容原有分屏布局）和 `tab`（每个 subagent 独立后台 Tab）。`allowSubagentSpawning` 是全局开关，控制子 agent 是否可以创建或管理其他 subagent，默认值为 `false`；设置为 `true` 后，子 agent 才会获得这些生命周期工具。`subagentExtensions` 是可选扩展路径列表；子 agent 不再自动发现项目级和全局扩展，只加载列表中的扩展，`subagent-done.ts` 始终加载。路径可以是绝对路径、`~/` 路径，或相对于 `PI_CODING_AGENT_DIR` 的路径。`/config:subagent herdr split|tab` 会更新 Herdr 字段。
+`herdrMode` 支持 `split`（默认，兼容原有分屏布局）和 `tab`（每个 subagent 独立后台 Tab）。`allowSubagentSpawning` 是全局开关，控制子 agent 是否可以创建或管理其他 subagent，默认值为 `false`；设置为 `true` 后，子 agent 才会获得这些生命周期工具。`subagentExtensions` 是可选的内置扩展标识和文件路径列表；子 agent 不再自动发现项目级和全局扩展，只加载列表中的扩展，`subagent-done.ts` 始终加载。路径可以是绝对路径、`~/` 路径，或相对于 `PI_CODING_AGENT_DIR` 的路径。`/config:subagent herdr split|tab` 会更新 Herdr 字段。
 
-现在也可以直接在输入框使用斜杠命令配置扩展：`/config:subagent extensions` 会自动发现项目级和全局 Pi 扩展，并打开可切换的候选列表。内置的 `subagent-done.ts` 会显示为必选项，始终加载且不能取消。已卸载的插件会显示为缺失并被跳过；保存候选列表时会清理这些残留路径。也可以选择“手动输入扩展路径”配置自定义入口。直接配置仍然支持 `/config:subagent extensions path-a.ts,path-b.ts`，清空可使用 `/config:subagent extensions clear`。另提供 `/config:subagent-extensions`（别名 `/subagent-extensions`），用法相同。修改会在下一个子会话启动时生效。
+现在也可以直接在输入框使用斜杠命令配置扩展：`/config:subagent extensions` 会先列出 Pi 内置扩展，再列出项目级和全局扩展，可逐项切换。内置的 `subagent-done.ts` 会显示为必选项，始终加载且不能取消。已卸载的插件会显示为缺失并被跳过；保存候选列表时会清理这些残留路径。也可以选择“手动输入路径或内置扩展名”，每行填写一项。直接配置仍然支持 `/config:subagent extensions path-a.ts,path-b.ts`，清空可使用 `/config:subagent extensions clear`。另提供 `/config:subagent-extensions`（别名 `/subagent-extensions`），用法相同。修改会在下一个子会话启动时生效。
+
+要让子会话加载 codemode，同时保留扩展隔离，勾选 `builtin:codemode` 并保存即可。列表还提供 `builtin:tool-search`、`builtin:mcp` 和 `builtin:llama.cpp`，默认都不勾选。内置标识可与文件路径混用，例如 `"subagentExtensions": ["builtin:codemode", "~/extensions/example.ts"]`。带参数的命令会**替换整个列表**。新建和恢复的 Pi 子会话（包括使用 subagent 后端的 Workflow）都会通过 `--extension` 将标识原样传给 Pi，请使用支持相应标识的 Pi 版本。加载扩展不会覆盖工具选择：还需在子会话的 `defaultTools` 中启用 codemode（例如 `["+codemode"]`），有显式工具白名单时则需把 `codemode` 加入白名单。
 
 ## 致谢
 
