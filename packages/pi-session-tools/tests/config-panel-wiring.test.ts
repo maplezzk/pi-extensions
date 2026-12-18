@@ -103,6 +103,7 @@ test("不带参数的配置命令打开面板，面板关闭强制会退出强�
     setActiveTools: (toolNames: string[]) => {
       activeTools = [...toolNames];
     },
+    appendEntry: () => undefined,
     sendMessage: () => undefined,
   } as unknown as ExtensionAPI;
   sessionTailCompaction(pi);
