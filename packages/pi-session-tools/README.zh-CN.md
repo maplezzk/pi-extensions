@@ -42,6 +42,8 @@ pi install npm:pi-session-tools
 
 也支持环境变量 `PI_SESSION_TOOLS_SQUASH_THRESHOLDS`（逗号分隔，如 `150k,75%`）。
 
+面板与命令保存提醒阈值时不做展示用的四舍五入，例如 `1001` 保存后仍为 1001 tokens。非法单位和不足一个 token 的绝对阈值会被忽略。
+
 ## 强制压缩
 
 强制压缩默认关闭。在同一个配置文件中设置 `0` 到 `1` 的 JSON 数字，表示模型上下文窗口占比：
