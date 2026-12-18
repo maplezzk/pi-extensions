@@ -40,6 +40,8 @@ Or use the interactive command `/config:session-tools` (alias `/pi-session-tools
 
 The environment variable `PI_SESSION_TOOLS_SQUASH_THRESHOLDS` (comma separated, e.g. `150k,75%`) is also supported.
 
+Thresholds saved from the panel or command round-trip without display rounding: e.g. `1001` stays at 1,001 tokens. Invalid suffixes and absolute values below one token are ignored.
+
 ## Forced squash
 
 Forced squash is disabled by default. Enable it with a JSON number from `0` to `1`, representing the fraction of the model context window:

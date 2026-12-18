@@ -38,8 +38,7 @@ import {
   formatPercentage,
   formatThreshold,
   formatTokens,
-  getTailCompactions,
-  listSquashCandidates,
+  isTailCompaction,
   listUserInputs,
   parseSquashThresholds,
   resolveThresholdTokens,
@@ -159,11 +158,6 @@ const SQUASH_COMPLETED_EVENT = "pi-session-tools:squash-completed";
 type SquashContinuation =
   | typeof CONTINUATION_AUTO
   | typeof CONTINUATION_NEXT_USER;
-
-/** 交接摘要中使用的 i18n key。 */
-const HANDOFF_I18N_KEYS = {
-  imagePlaceholder: "imagePlaceholder",
-} as const;
 
 const TailCompactionParams = Type.Object({
   from: Type.Integer({
@@ -334,11 +328,6 @@ function loadForceSquashRatio(): number | null {
   return null;
 }
 
-/** 把阈值数组序列化回配置值（k/百分比），供命令展示与写入。 */
-function serializeThresholds(thresholds: SquashThreshold[]): string[] {
-  return thresholds.map(formatThreshold);
-}
-
 /** 读取配置供命令合并写回；损坏文件会在启动通知后由显式保存覆盖。 */
 function readSquashConfigForWrite(configPath: string): Record<string, unknown> {
   try {
@@ -371,7 +360,7 @@ function writeSquashConfig(values: Record<string, unknown>): string {
 /** 写入提醒阈值配置并刷新运行时状态。 */
 function saveSquashThresholds(thresholds: SquashThreshold[]): string {
   const configPath = writeSquashConfig({
-    [CONFIG_THRESHOLDS_KEY]: serializeThresholds(thresholds),
+    [CONFIG_THRESHOLDS_KEY]: thresholds.map(formatThreshold),
   });
   squashThresholds = thresholds;
   return configPath;
@@ -459,8 +448,6 @@ function readForceCheckpoint(branch: SessionEntry[]): ForceCheckpoint | null {
   return null;
 }
 
-let pending: PendingTailCompaction | null = null;
-
 /** 构造 Pi 工具的纯文本结果，并按需标记业务错误。 */
 function textResult(text: string, isError = false) {
   return {
@@ -472,6 +459,7 @@ function textResult(text: string, isError = false) {
 
 /** 注册会话日志、尾部压缩工具及其生命周期处理器。 */
 export default function contextFoldExtension(pi: ExtensionAPI) {
+  let pending: PendingTailCompaction | null = null;
   let latestAgentRunStoppedNormally = false;
   let forceState: ForceSquashState | null = null;
   /** 压缩前抓到的 system 消息；压缩刚完成的那一轮请求已经看不到它们。 */
@@ -587,10 +575,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
     /** 返回当前 active branch 上可作为压缩起点的 user turn。 */
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const branch = ctx.sessionManager.getBranch();
-      const inputs = listSquashCandidates(
-        branch,
-        i18n.t("imagePlaceholder"),
-      );
+      const inputs = listUserInputs(branch, i18n.t("imagePlaceholder"));
 
       return textResult(
         JSON.stringify(
@@ -656,7 +641,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
       const summaryWithTimeline = ensureHandoffTimeline(
         summary,
         startIndex >= 0 ? branch.slice(startIndex) : [],
-        i18n.t(HANDOFF_I18N_KEYS.imagePlaceholder),
+        i18n.t("imagePlaceholder"),
       );
 
       pending = {
@@ -875,7 +860,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
   // 这段过滤自然为空，真正的修复在下面的 `context_with_system`。
   pi.on("context", async (event, ctx) => {
     const branch = ctx.sessionManager.getBranch();
-    if (getTailCompactions(branch).length === 0) return;
+    if (!branch.some(isTailCompaction)) return;
 
     const rebuilt = ctx.sessionManager
       .buildContextEntries()
@@ -909,7 +894,7 @@ export default function contextFoldExtension(pi: ExtensionAPI) {
     }
 
     const branch = ctx.sessionManager.getBranch();
-    if (getTailCompactions(branch).length === 0) return undefined;
+    if (!branch.some(isTailCompaction)) return undefined;
 
     const rebuilt = ctx.sessionManager
       .buildContextEntries()
@@ -1021,7 +1006,7 @@ async function handleConfigCommand(
     notifySession(
       ctx,
       i18n.t("configSaved", {
-        thresholds: serializeThresholds(parsed).join(", "),
+        thresholds: parsed.map(formatThreshold).join(", "),
         path: configPath,
       }),
       "info",
@@ -1136,32 +1121,16 @@ function checkContextThreshold(
     measuredPercentage === null || measuredPercentage === undefined
       ? formatContextPercentage(tokens, contextWindow)
       : formatPercentage(measuredPercentage);
-  const thresholdText = formatTokens(candidate.resolved);
-  notifySession(
-    ctx,
-    i18n.t("contextHintNotice", {
-      tokens: tokensText,
-      contextWindow: contextWindowText,
-      contextPercentage,
-      threshold: thresholdText,
-    }),
-    "info",
-  );
+  const params = {
+    tokens: tokensText, contextWindow: contextWindowText, contextPercentage,
+    threshold: formatTokens(candidate.resolved),
+  };
+  notifySession(ctx, i18n.t("contextHintNotice", params), "info");
   // 停止后立即投递并触发下一轮，让主 agent 立即评估是否压缩（不排队等下次用户输入）。
   pi.sendMessage(
     {
       customType: SESSION_SQUASH_HINT_TYPE,
-      content: [
-        {
-          type: "text",
-          text: i18n.t("contextHint", {
-            tokens: tokensText,
-            contextWindow: contextWindowText,
-            contextPercentage,
-            threshold: thresholdText,
-          }),
-        },
-      ],
+      content: [{ type: "text", text: i18n.t("contextHint", params) }],
       display: false,
       details: { tokens, threshold: candidate.resolved },
     },
