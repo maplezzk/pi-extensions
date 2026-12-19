@@ -42,6 +42,7 @@ import {
   formatStatusAggregate,
   formatStatusLine,
   formatTransitionLine,
+  markWaitingBlocked,
   observeStatus,
   loadStatusConfig,
   parseStatusConfig,
@@ -1181,10 +1182,11 @@ describe("subagent discovery", () => {
       testApi.resolveEffectiveInteractive({ name: "A", task: "T" }, {}),
       true,
     );
-    // Bare spawns with no agent defs are interactive by default.
+    // Bare spawns without an agent definition are autonomous: nobody configured
+    // an interactive role, so the parent keeps supervision and squash recovery.
     assert.equal(
       testApi.resolveEffectiveInteractive({ name: "A", task: "T" }, null),
-      true,
+      false,
     );
   });
 
@@ -1221,6 +1223,21 @@ describe("subagent discovery", () => {
         { autoExit: true, interactive: false },
       ),
       true,
+    );
+    // The explicit parameter also wins when no agent definition exists at all.
+    assert.equal(
+      testApi.resolveEffectiveInteractive(
+        { name: "A", task: "T", interactive: true },
+        null,
+      ),
+      true,
+    );
+    assert.equal(
+      testApi.resolveEffectiveInteractive(
+        { name: "A", task: "T", interactive: false },
+        { autoExit: false },
+      ),
+      false,
     );
   });
 
@@ -2424,6 +2441,41 @@ describe("subagent status renderer", () => {
         );
       }
     }
+  });
+
+  it("labels a long waiting subagent as blocked until activity resumes", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const now = Date.now();
+    let state = createStatusState({ source: "pi", startTimeMs: now - 120_000 });
+    state = observeStatus(state, {
+      snapshot: "present",
+      updatedAt: now - 90_000,
+      sequence: 1,
+      phase: "waiting",
+      waitingSince: now - 90_000,
+    }, now - 90_000);
+    state = markWaitingBlocked(state, now);
+
+    const widgetLines = testApi.renderSubagentWidgetLines(
+      [{ startTime: now - 120_000, name: "Worker", cli: "pi", statusState: state }],
+      120,
+    ).join("\n");
+    assert.match(widgetLines, /waiting 1m · blocked/);
+
+    const resumed = observeStatus(state, {
+      snapshot: "present",
+      updatedAt: now,
+      sequence: 2,
+      phase: "active",
+      active: true,
+      activeScope: "tool",
+    }, now);
+    const resumedLines = testApi.renderSubagentWidgetLines(
+      [{ startTime: now - 120_000, name: "Worker", cli: "pi", statusState: resumed }],
+      120,
+    ).join("\n");
+    assert.doesNotMatch(resumedLines, /blocked/);
+    assert.match(resumedLines, /active/);
   });
 });
 

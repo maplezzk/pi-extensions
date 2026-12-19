@@ -10,7 +10,7 @@ https://github.com/user-attachments/assets/30adb156-cfb4-4c47-84ca-dd4aa80cba9f
 
 Call `subagent()` and it **returns immediately**. The sub-agent runs in its own terminal pane. A live widget above the input shows all running agents with their current state — `starting`, `active`, `waiting`, `stalled`, or `running`. When a sub-agent finishes, its result is **steered back** into the main session as an async notification — triggering a new turn so the agent can process it. Completion reminders are injected only after the model stops normally; user aborts and provider errors stay quiet.
 
-Spawn and resume pass the resolved mode as `PI_SUBAGENT_INTERACTIVE=1|0`; child extensions must use this explicit value rather than infer it from `PI_SUBAGENT_AUTO_EXIT`. When `pi-session-tools:squash-completed` reports a successful `next-user` squash, only autonomous (`0`) children may receive one delayed completion reminder. Disabled reminders, manual takeover, interruption, new activity, stale session/leaf events, and already-reported completion suppress it; `auto` squashes and interactive children never receive this compensation.
+Spawn and resume pass the resolved mode as `PI_SUBAGENT_INTERACTIVE=1|0`; child extensions must use this explicit value rather than infer it from `PI_SUBAGENT_AUTO_EXIT`. A bare `subagent({ name, task })` call without an agent definition resolves to autonomous; interactive mode now requires an explicit `interactive` parameter or a user-driven agent role. When `pi-session-tools:squash-completed` reports a successful `next-user` squash, only autonomous (`0`) children may receive one delayed completion reminder. Disabled reminders, manual takeover, interruption, new activity, stale session/leaf events, and already-reported completion suppress it; `auto` squashes and interactive children never receive this compensation.
 
 ```
 ╭─ Subagents ──────────────────────────── 2 running ─╮
@@ -158,7 +158,25 @@ The widget tracks each Pi-backed sub-agent from a child-written runtime snapshot
 
 These labels are no longer derived from session-file growth. Session JSONL is still used for transcript, resume, lineage, and result extraction, but Pi-backed liveness now comes from a small activity snapshot written by the child extension. A fixed internal watchdog marks a run as `stalled` when valid snapshots never appear, stop being readable, or stop matching the current child; valid long-running `active` or `waiting` states do not become `stalled` just because time passes. When a run enters `stalled` or recovers from it, the parent agent receives a steer message so it can react. All other status transitions stay in the widget only.
 
-**Interactive subagents stay silent.** Long-running user-driven subagents (e.g. `planner`) do not wake the parent session on `stalled`/`recovered` transitions — the user is working directly in the subagent's pane, and a steer message there would just burn an orchestrator turn on a no-op "still waiting" ping. The widget still updates normally, and child snapshots are still recorded/classified regardless of the `interactive` setting. By default, agents with `auto-exit: true` are treated as autonomous and get stall pings; agents without it are treated as interactive and stay quiet. Override per-agent with `interactive: true|false` in frontmatter, or per-spawn with `interactive: true|false` on the tool call.
+**Interactive subagents stay silent.** Long-running user-driven subagents (e.g. `planner`) do not wake the parent session on `stalled`/`recovered` transitions — the user is working directly in the subagent's pane, and a steer message there would just burn an orchestrator turn on a no-op "still waiting" ping. The widget still updates normally, and child snapshots are still recorded/classified regardless of the `interactive` setting. By default, agents with `auto-exit: true` are treated as autonomous and get stall pings; agents without it are treated as interactive and stay quiet. A bare spawn with no agent definition is autonomous. Override per-agent with `interactive: true|false` in frontmatter, or per-spawn with `interactive: true|false` on the tool call.
+
+**Waiting is supervised too.** `waiting` never becomes `stalled` — a valid snapshot that says "the model stopped and is waiting for input" is healthy, so the old logic had no way to notice a child that compacted its context and then idled for hours. For every Pi-backed, non-interactive subagent that stays in `waiting`, the parent now counts the continuous wait and escalates once per milestone:
+
+| Wait | Action |
+| --- | --- |
+| 30s | Write `${sessionFile}.nudge` asking the child to report a result or a blocker. |
+| 60s | Second nudge through the same sidecar (it replaces the first one). |
+| 90s | Queue a `subagent_waiting_blocked` follow-up to the parent (`triggerTurn`), and label the child `blocked` in the widget. |
+
+The child consumes the sidecar with a 2 second poll (`PI_SUBAGENT_NUDGE_INBOX_INTERVAL_MS` overrides it) and injects it as a `followUp` user message only when it is autonomous, idle, has no queued message, has not reported completion, and was not taken over; the file is deleted after injection. The follow-up is queued, never a steer, so a busy parent is not interrupted. Any new activity (`sequence` or `phase` change, or a new `waitingSince`) clears the watchdog and the `blocked` label and restarts the count. Completed children, interactive children, Claude-backed children, and children without a session file are excluded.
+
+**Display and protection are independent.** Supervision is protection, not display: setting `status.enabled` to `false` silences only the widget's status label and the `subagent_status` stalled/recovered broadcasts. The waiting watchdog keeps running for autonomous children, so turning the status panel off never turns off the 90 second wake-up.
+
+**A human in the child pane wins.** When real input reaches the child (`interactive`/`rpc`, never `extension`-injected prompts or sidecar nudges), the child records `hasUserTakeover` in its activity snapshot. From then on the parent stops counting that wait: it writes no more sidecar nudges, sends no `subagent_waiting_blocked`, clears any unconsumed `.nudge` file, and never shows the `blocked` label for that child. Extension input must never be treated as a takeover.
+
+**Compaction reminders keep the answer.** A successful `next-user` compaction reminder carries the last normal-stop assistant text so the compacted child can confirm its result instead of redoing the task: up to 12,000 characters it is inlined in full (the incident answer was 8,851 characters, so truncating to the first 2,000 lost most of the conclusion). Longer text is excerpted to about 2,000 characters and the full text is written to `${sessionFile}.last-normal-text.md` next to the child session, which the child may read on demand with the `read` tool; that file is overwritten per write, deleted on `session_start`/`session_shutdown`, and the reminder never writes `.exit` or reports completion itself.
+
+That exclusion leaves a known gap: an interactive child (`planner`, `interactive: true`, or a role whose `auto-exit` is not `true`) gets neither the compaction reminder nor the waiting watchdog, so a child that idles after a compaction stays silent until the user looks at its pane. Only bare spawns and autonomous roles are covered end to end.
 
 #### Configuration
 
@@ -205,7 +223,7 @@ subagent({ name: "Designer", agent: "game-designer", cwd: "agents/game-designer"
 | `name`                 | string  | required       | Display name (shown in widget and pane title)                                                     |
 | `task`                 | string  | required       | Task prompt for the sub-agent                                                                     |
 | `agent`                | string  | —              | Load defaults from agent definition                                                               |
-| `interactive`          | boolean | derived        | Mark this spawn as interactive (don't wake the parent on stall/recovery). Defaults to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit`. |
+| `interactive`          | boolean | derived        | Mark this spawn as interactive (don't wake the parent on stall/recovery, don't compensate squash completion). Defaults to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit`; a spawn without an agent definition is autonomous. |
 | `model`                | string  | —              | Override agent's default model                                                                    |
 | `systemPrompt`         | string  | —              | Append to system prompt                                                                           |
 | `skills`               | string  | —              | Comma-separated skill names                                                                       |
@@ -324,7 +342,7 @@ You are a specialized agent that does X...
 | `spawning`    | boolean | Legacy field retained for compatibility. Use the global `allowSubagentSpawning` setting to control child-session subagent lifecycle tools. |
 | `deny-tools`  | string  | Comma-separated extension tool names to deny                                                                                                                                                                                                                                |
 | `auto-exit`   | boolean | Auto-shutdown when the agent finishes its turn — no `subagent_done` call needed. If the user sends any input, auto-exit is permanently disabled and the user takes over the session. Recommended for autonomous agents (scout, worker); not for interactive ones (planner). Also determines the default value of `interactive` (see below). |
-| `interactive` | boolean | derived        | Override whether stall/recovery transitions wake the parent session. Defaults to the inverse of `auto-exit`: autonomous agents (`auto-exit: true`) are non-interactive and get stall pings; agents without `auto-exit` are interactive and stay quiet. Explicit values take precedence. |
+| `interactive` | boolean | derived        | Override whether stall/recovery transitions wake the parent session and whether the child receives squash-completion compensation. Defaults to the inverse of `auto-exit`: autonomous agents (`auto-exit: true`) are non-interactive and get stall pings; agents without `auto-exit` are interactive and stay quiet. A spawn without an agent definition is non-interactive (autonomous). Explicit values take precedence. |
 | `cwd`         | string  | Default working directory (absolute or relative to project root)                                                                                                                                                                                                            |
 | `disable-model-invocation` | boolean | Hide this agent from discovery surfaces like `subagents_list`. The agent still remains directly invokable by explicit name via `subagent({ agent: "name", ... })`. |
 
@@ -374,7 +392,7 @@ auto-exit: true
 
 Controls whether status transitions (`stalled`, `recovered`) wake the parent session with a steer message.
 
-**Default:** the inverse of `auto-exit`. Autonomous agents (`auto-exit: true`) are non-interactive and ping the parent on stall/recovery; agents without `auto-exit` are interactive and stay quiet. Bare spawns with no agent defs are treated as interactive.
+**Default:** the inverse of `auto-exit`. Autonomous agents (`auto-exit: true`) are non-interactive and ping the parent on stall/recovery; agents without `auto-exit` are interactive and stay quiet. Bare spawns with no agent defs are autonomous — nothing configured a user-driven role, so the parent keeps supervision and squash recovery. Interactive mode therefore always requires an explicit parameter, an agent definition, or a resumed session that resolved `autoExit: false`.
 
 **Why it exists:** Interactive agents can run for minutes or hours while the user thinks, types, and reads in the subagent's pane. Child snapshots still update the widget, but stalled/recovered supervision messages rarely need to wake the parent for user-driven sessions. Skipping the steer keeps the parent quiet until the child actually finishes.
 
@@ -388,6 +406,12 @@ Controls whether status transitions (`stalled`, `recovered`) wake the parent ses
 name: planner
 # interactive defaults to true because auto-exit is not set
 ---
+```
+
+```typescript
+// No agent definition: autonomous, so the parent is woken on stall/recovery
+// and a successful `next-user` squash still sends the completion reminder.
+subagent({ name: "Audit", task: "Review the diff" });
 ```
 
 Or per spawn:

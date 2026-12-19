@@ -4,54 +4,34 @@
  * 读取 models.json 中带 "discoverModels": true 的 provider，请求
  * GET modelsUrl（缺省为 {baseUrl}/models）自动发现模型并注册，无需手写 models 数组。
  *
- * 配置方式（二选一）：
- * 1. pi 终端内执行 /config:model-discovery，交互式添加/删除/重新发现 provider（推荐）；
- * 2. 直接编辑 ~/.pi/agent/models.json：
- * {
- *   "providers": {
- *     "llm-proxy": {
- *       "name": "LLM Proxy",
- *       "baseUrl": "http://127.0.0.1:9000/pi/v1",
- *       "apiKey": "sk-1234",
- *       "api": "openai-completions",
- *       "discoverModels": true
- *     }
- *   }
- * }
- *
  * 行为约定：
- * - 首次发现成功后，模型列表持久化到 ~/.pi/agent/extensions/pi-models-discovery/cache.json；
- *   之后每次启动直接读缓存注册，不请求网络。配置指纹
- *   （baseUrl+api+apiKey+headers+compat+modelsUrl）变化时缓存自动失效，重新走网络发现。
- * - /config:model-discovery-refresh 强制重新拉取所有发现 provider 并更新缓存；
- *   /model 打开时触发的在线 refreshModels 同样走网络并同步更新缓存。
- * - baseUrl / api 由扩展显式转发（pi 的 extension 组合层要求），
- *   apiKey / name / headers / compat 不写回注册配置，由 pi 的 models.json 层回落生效。
- * - provider 级 compat 会被合并进每个发现的模型（pi 的 models.json provider 级 compat
- *   不作用于 extension 注册的模型，故在此转发）。
- * - 同一模型列表 URL+apiKey+headers+compat 的多个 provider 共享一次发现请求。
- * - 发现失败：该 provider 保留 models.json 手写 models（如有，作为离线回退），
- *   并通过 notify 显式警告，不静默降级；单个 provider 失败不影响其他 provider 注册。
- * - 注册 refreshModels：打开 /model 触发在线刷新时重新发现；
- *   离线初始化（allowNetwork=false）返回上次成功列表（含缓存），尚无成功记录时抛错，
- *   以免空列表清掉 models.json 手写 models。
- * - 发现模型默认隐藏 xhigh/max；provider.compat.thinkingLevelMap 可显式开启或覆盖档位，
- *   provider.compat.reasoning 可关闭推理；逐模型差异用 provider.modelOverrides 覆盖。
- * - modelApis 按模型 ID 精确覆盖协议，未匹配的沿用 provider.api；首次发现、缓存与刷新统一应用。
- *   覆盖值不写入目录缓存，改映射不必重新联网发现。
- * - 发现请求的 apiKey 解析仅支持字面量与 $ENV_VAR/${ENV_VAR} 插值；
- *   "!command" 形式的 apiKey 跳过发现（显式警告），pi 发起聊天请求时仍由 pi 自身解析。
- * - /config:model-discovery 命令对 models.json 的修改立即生效（registerProvider 运行时可直接调用）；
- *   直接手编 models.json 后需 /reload 扩展生效。
- * - 本插件不使用 console.*：所有用户可见消息走 ctx.ui.notify；
+ * - 统一以 Pi 原生刷新生命周期（ModelRuntime.refresh → refreshModels）为模型发现与持久化入口：
+ *   每次 refreshModels 重读当前 models.json 配置，并全程复用 Pi 的代次、并发取消（context.signal）
+ *   与发布队列（context.publish）。
+ * - 持久化走 Pi 原生 ModelsStore（context.stored + context.publish({ persist })，落盘到 models-store.json）。
+ *   配置指纹（baseUrl+api+modelsUrl+解析后 headers+compat 及当前 api_key/凭据环境，不含易变 OAuth token）
+ *   以 SHA-256 保存于扩展专用的 discoveryFingerprint 字段，不占用远端 HTTP 校验用的 etag/lastModified，
+ *   也不落盘明文密钥；若 store 中已存在非本扩展写入的条目（如 Pi 内置远端目录），不覆盖也不删除。
+ * - 离线阶段（allowNetwork=false，含启动、pi --list-models、pi -p、PI_OFFLINE）直接从 context.stored 恢复，
+ *   不发起网络请求；无匹配缓存时返回 undefined，保留 models.json 手写 models 回退，同时不阻断后续在线阶段。
+ * - 在线阶段（allowNetwork=true，含交互/RPC 后台刷新、打开 /model、/config:model-discovery-refresh 与面板刷新）
+ *   统一使用 Pi 核心已解析传入的 context.credential（涵盖运行期 key、auth.json api_key/oauth 及自动刷新、
+ *   models.json 的 $ENV_VAR 与 !command）；按 Pi 鉴权规则，本地无鉴权服务可配置占位 apiKey（如 "ollama"）
+ *   或通过 /login 接入完整刷新与 /model 可用列表。
+ * - 错误提示中的 URL 会脱敏用户信息与常见密钥查询参数，不泄露凭据。
+ * - provider 级 compat 会被合并进每个发现的模型；发现模型默认隐藏 xhigh/max，可用 provider.compat 覆盖。
+ * - modelApis 按模型 ID 精确覆盖协议，未匹配的沿用 provider.api；覆盖值不写入持久化目录，改映射无需联网。
+ * - 本插件不使用 console.*：所有用户可见消息走 notifyWithSource；
  *   加载期（无 ctx）产生的消息收集到 pendingNotices，session_start 时统一 flush。
  */
 
-import type { Api, ModelCostRates } from "@earendil-works/pi-ai";
+import type { Api, Credential, Model, ModelCostRates, ModelsStoreEntry, RefreshModelsContext } from "@earendil-works/pi-ai";
+import { getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { createHash } from "node:crypto";
+import { readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { NOTICE_TAG_COLOR, createTranslator, installNoticeRenderer, loadCatalog, notifyWithSource, type NoticeColor, type NoticeSource } from "pi-extensions-i18n";
 import { openDiscoveryPanel, type PanelProvider } from "./config-panel.ts";
 import { applyModelApis, isModelApis } from "./model-apis.ts";
@@ -59,27 +39,24 @@ import { applyModelApis, isModelApis } from "./model-apis.ts";
 const i18n = createTranslator(loadCatalog(new URL("../locales/index.json", import.meta.url)));
 
 const FETCH_TIMEOUT_MS = 5000;
+const REGISTRATION_SYNC_WAIT_MS = 100;
 const DISCOVERY_MARKER = "discoverModels";
-const LOG_PREFIX = "[model-discovery]";
-/** 本扩展的提示标签；短且唯一，便于在会话里定位来源。 */
+const STORE_FINGERPRINT_PREFIX = "pi-models-discovery:v1:";
+const SENSITIVE_QUERY_PARAM = /^(?:api[_-]?key|key|token|access[_-]?token|auth|secret|password|sig|signature)$/i;
+const BUILTIN_PROVIDER_IDS: ReadonlySet<string> = new Set<string>([...getBuiltinProviders(), "radius"]);
 const NOTICE_TAG = "models";
-/** 提示标签颜色：所有扩展统一用弱化色，来源靠 tag 文本区分，不靠颜色。 */
 const NOTICE_COLOR: NoticeColor = NOTICE_TAG_COLOR;
-/** 本扩展的提示来源。 */
 const NOTICE_SOURCE: NoticeSource = { tag: NOTICE_TAG, color: NOTICE_COLOR };
 
-
-/** 用户可见消息（级别与 ctx.ui.notify 的 type 对齐）；供通知中继与无 ctx 的收集队列共用 */
 interface Notice {
 	level: "info" | "warning" | "error";
 	message: string;
 }
 
-/** 用户可见消息的统一出口：带来源标签与颜色（有 UI 传入 ctx 时），否则交给外部回调转发 */
 type NoticeSink = (notice: Notice, ctx?: CommandCtx) => void;
 
 /** models.json 中 provider 条目的读取形态（含发现标记） */
-interface DiscoveryProviderEntry {
+export interface DiscoveryProviderEntry {
 	id: string;
 	name?: string;
 	baseUrl?: string;
@@ -90,8 +67,15 @@ interface DiscoveryProviderEntry {
 	modelApis?: unknown;
 	headers?: Record<string, string>;
 	compat?: Record<string, unknown>;
+	oauth?: string;
 	/** 发现标记；面板关闭发现时写 false（实际会删掉这个键）。 */
 	discoverModels?: boolean;
+}
+
+type ValidDiscoveryProviderEntry = DiscoveryProviderEntry & { baseUrl: string; api: string };
+
+interface DiscoveryStoreEntry extends ModelsStoreEntry {
+	discoveryFingerprint?: string;
 }
 
 /** 模型列表条目按别名归一后的元数据；缺失字段由 buildModel 补默认值。 */
@@ -105,16 +89,19 @@ export interface ModelMetadata {
 	cost?: Partial<ModelCostRates>;
 }
 
-/** 持久化缓存中单个 provider 的条目 */
-interface CachedProviderEntry {
-	fingerprint: string;
-	fetchedAt: string;
-	models: ProviderModelConfig[];
-}
-
-interface CacheFile {
-	version: 1;
-	providers: Record<string, CachedProviderEntry>;
+/** 扩展实例内共享的轻量运行期状态。 */
+interface DiscoveryRuntime {
+	/** 当前已知的有效发现 provider 配置（供面板快速比对指纹；refreshModels 每次仍会重读 models.json）。 */
+	entries: Map<string, ValidDiscoveryProviderEntry>;
+	/** 已调用 pi.registerProvider 的基础元数据，仅在新增或 baseUrl/api 变化时重新注册。 */
+	registeredSpecs: Map<string, { baseUrl: string; api: string }>;
+	/** 等待 registerProvider 触发的内部离线 refresh 完成的通知回调，避免打断随后的在线 refresh。 */
+	registrationWaiters: Map<string, Array<() => void>>;
+	/** 记录每次真实在线发现成功发布的递增序号与模型列表，避免跳过/竞态误报。 */
+	onlineSuccessSeq: Map<string, number>;
+	lastOnlineModels: Map<string, ProviderModelConfig[]>;
+	/** 加载期提示队列。 */
+	pendingNotices: Notice[];
 }
 
 /** 与 pi dist/utils/json.js 的 stripJsonComments 一致：去 // 行注释与尾随逗号，保留字符串字面量 */
@@ -128,89 +115,119 @@ function modelsJsonPath(): string {
 	return join(getAgentDir(), "models.json");
 }
 
-function cachePath(): string {
-	return join(getAgentDir(), "extensions", "pi-models-discovery", "cache.json");
+function canonicalizeJson(value: unknown): unknown {
+	if (Array.isArray(value)) return value.map(canonicalizeJson);
+	if (value && typeof value === "object") {
+		const sorted: Record<string, unknown> = {};
+		for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+			const nested = (value as Record<string, unknown>)[key];
+			if (nested !== undefined) sorted[key] = canonicalizeJson(nested);
+		}
+		return sorted;
+	}
+	return value;
 }
 
-/** 缓存失效指纹：provider 配置中影响发现结果的字段 */
-function providerFingerprint(entry: DiscoveryProviderEntry): string {
-	return JSON.stringify([
+/** 脱敏诊断消息里的 URL：隐藏 userinfo 与常见密钥类查询参数。 */
+export function sanitizeUrlForNotice(rawUrl: string): string {
+	try {
+		const parsed = new URL(rawUrl);
+		if (parsed.username || parsed.password) {
+			parsed.username = parsed.username ? "[REDACTED]" : "";
+			parsed.password = parsed.password ? "[REDACTED]" : "";
+		}
+		for (const key of [...parsed.searchParams.keys()]) {
+			if (SENSITIVE_QUERY_PARAM.test(key)) {
+				parsed.searchParams.set(key, "[REDACTED]");
+			}
+		}
+		return parsed.toString();
+	} catch {
+		return rawUrl;
+	}
+}
+
+function sanitizeErrorReason(
+	reason: string,
+	request: PreparedFetchRequest,
+	safeUrl: string,
+): string {
+	let out = reason
+		.replaceAll(request.url, safeUrl)
+		.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => sanitizeUrlForNotice(match));
+	for (const value of Object.values(request.headers)) {
+		if (!value) continue;
+		for (const secret of value.startsWith("Bearer ") && value.length > 7 ? [value, value.slice(7)] : [value]) {
+			out = out.replaceAll(secret, "[REDACTED]");
+			const escaped = JSON.stringify(secret).slice(1, -1);
+			if (escaped && escaped !== secret) out = out.replaceAll(escaped, "[REDACTED]");
+		}
+	}
+	return out.replace(/Bearer\s+\S+/gi, "Bearer [REDACTED]");
+}
+
+function sanitizeRefreshError(err: unknown): string {
+	const raw = err instanceof Error ? err.message : String(err);
+	return raw.replace(/(from shell command:\s*).+$/i, "$1[REDACTED]");
+}
+
+function resolveFingerprintAuth(
+	entry: DiscoveryProviderEntry,
+	credential?: Credential,
+): { authInput: unknown; env?: Record<string, string> } {
+	if (credential) {
+		if (credential.type === "oauth") {
+			// 仅绑定鉴权类型，不纳入易变的 access/refresh token，避免 OAuth 例行刷新误失效离线缓存。
+			return { authInput: ["oauth"] };
+		}
+		if (credential.type === "api_key") {
+			return {
+				authInput: ["api_key", credential.key ?? "", canonicalizeJson(credential.env ?? {})],
+				env: credential.env,
+			};
+		}
+	}
+	if (entry.apiKey !== undefined) {
+		const resolved = resolveEnvValue(entry.apiKey);
+		const effectiveKey = resolved.error ? entry.apiKey : (resolved.value ?? "");
+		return { authInput: ["api_key", effectiveKey, {}] };
+	}
+	return { authInput: undefined };
+}
+
+function resolveHeadersForFingerprint(
+	headers: Record<string, string> | undefined,
+	extraEnv?: Record<string, string>,
+): Record<string, string> {
+	const out: Record<string, string> = {};
+	for (const [key, rawValue] of Object.entries(headers ?? {})) {
+		const resolved = resolveEnvValue(rawValue, extraEnv);
+		out[key] = resolved.error ? rawValue : (resolved.value ?? "");
+	}
+	return out;
+}
+
+/**
+ * 缓存失效指纹：对影响发现结果的配置字段、解析后 headers 与当前鉴权摘要做 SHA-256，
+ * 存入扩展专用的 discoveryFingerprint 字段，避免明文密钥落盘，也不随 OAuth token 刷新误失效。
+ */
+export function providerFingerprint(entry: DiscoveryProviderEntry, credential?: Credential): string {
+	const { authInput, env } = resolveFingerprintAuth(entry, credential);
+	const payload = JSON.stringify([
 		entry.baseUrl ?? "",
 		entry.api ?? "",
-		entry.apiKey ?? "",
-		entry.headers ?? {},
-		entry.compat ?? {},
-		// 未配置 modelsUrl 时保留已有指纹，避免让旧缓存失效。
+		canonicalizeJson(resolveHeadersForFingerprint(entry.headers, env)),
+		canonicalizeJson(entry.compat ?? {}),
 		...(entry.modelsUrl ? [entry.modelsUrl] : []),
+		...(authInput !== undefined ? [authInput] : []),
 	]);
+	const digest = createHash("sha256").update(payload).digest("hex");
+	return `${STORE_FINGERPRINT_PREFIX}${digest}`;
 }
 
-/** 读取模型缓存；文件不存在视为空缓存，损坏则显式警告并视为空缓存（不静默降级） */
-async function readCache(notices: Notice[]): Promise<CacheFile> {
-	let raw: string;
-	try {
-		raw = await readFile(cachePath(), "utf-8");
-	} catch (err) {
-		if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-			notices.push({
-				level: "warning",
-				message: `${LOG_PREFIX} ${i18n.t("cacheReadFailed", { reason: err instanceof Error ? err.message : String(err) })}`,
-			});
-		}
-		return { version: 1, providers: {} };
-	}
-	try {
-		const parsed = JSON.parse(raw) as CacheFile;
-		if (parsed && typeof parsed === "object" && parsed.providers && typeof parsed.providers === "object") {
-			return { version: 1, providers: parsed.providers };
-		}
-		throw new Error("unexpected cache shape");
-	} catch (err) {
-		notices.push({
-			level: "warning",
-			message: `${LOG_PREFIX} ${i18n.t("cacheReadFailed", { reason: err instanceof Error ? err.message : String(err) })}`,
-		});
-		return { version: 1, providers: {} };
-	}
-}
-
-/** 发现成功后持久化模型列表；写失败仅警告（不影响本次注册） */
-async function persistCachedModels(
-	entry: DiscoveryProviderEntry,
-	models: ProviderModelConfig[],
-	notices: Notice[],
-): Promise<void> {
-	try {
-		const cache = await readCache([]);
-		cache.providers[entry.id] = {
-			fingerprint: providerFingerprint(entry),
-			fetchedAt: new Date().toISOString(),
-			models,
-		};
-		await mkdir(dirname(cachePath()), { recursive: true });
-		await writeFile(cachePath(), `${JSON.stringify(cache, null, 2)}\n`, "utf-8");
-	} catch (err) {
-		notices.push({
-			level: "warning",
-			message: `${LOG_PREFIX} ${entry.id}: ${i18n.t("cacheWriteFailed", { reason: err instanceof Error ? err.message : String(err) })}`,
-		});
-	}
-}
-
-/** 删除 provider 时同步移除其缓存条目 */
-async function removeCachedModels(id: string, notices: Notice[]): Promise<void> {
-	try {
-		const cache = await readCache([]);
-		if (!(id in cache.providers)) return;
-		delete cache.providers[id];
-		await mkdir(dirname(cachePath()), { recursive: true });
-		await writeFile(cachePath(), `${JSON.stringify(cache, null, 2)}\n`, "utf-8");
-	} catch (err) {
-		notices.push({
-			level: "warning",
-			message: `${LOG_PREFIX} ${id}: ${i18n.t("cacheWriteFailed", { reason: err instanceof Error ? err.message : String(err) })}`,
-		});
-	}
+function abortError(signal: AbortSignal): Error {
+	if (signal.reason instanceof Error) return signal.reason;
+	return new DOMException("The operation was aborted.", "AbortError");
 }
 
 /** 读取 models.json 完整内容（保留所有顶层字段与其他 provider 原样） */
@@ -230,6 +247,19 @@ async function readModelsFile(): Promise<{ data: Record<string, unknown>; error:
 	} catch (err) {
 		return { data: {}, error: i18n.t("parseFailed", { reason: err instanceof Error ? err.message : String(err) }) };
 	}
+}
+
+/** 读取当前 models.json 中指定 provider 的最新合法配置，避免把新凭据发往旧端点。 */
+async function readFreshProviderEntry(
+	providerId: string,
+	runtime: DiscoveryRuntime,
+): Promise<ValidDiscoveryProviderEntry | undefined> {
+	const { data, error } = await readModelsFile();
+	if (error) return undefined;
+	const found = pickDiscoveryProviders(data).find((entry) => entry.id === providerId);
+	if (!found || !validateEntry(found, [])) return undefined;
+	runtime.entries.set(providerId, found);
+	return found;
 }
 
 /** 写回 models.json；写前备份到 models.json.discovery-bak。注意：注释与键序格式不被保留 */
@@ -269,6 +299,7 @@ function pickDiscoveryProviders(data: Record<string, unknown>): DiscoveryProvide
 				value.compat && typeof value.compat === "object"
 					? (value.compat as Record<string, unknown>)
 					: undefined,
+			oauth: typeof value.oauth === "string" ? value.oauth : undefined,
 		});
 	}
 	return providers;
@@ -276,9 +307,12 @@ function pickDiscoveryProviders(data: Record<string, unknown>): DiscoveryProvide
 
 /**
  * 解析发现请求用的配置值：字面量、$ENV_VAR / ${ENV_VAR} 插值、$$ 与 $! 转义。
- * 不执行 "!command"（由 pi 请求时自行处理），遇到时返回 error。
+ * 不主动执行 "!command"（models.json 中的 !command 由 Pi 核心在进入 refreshModels 前解析）。
  */
-function resolveEnvValue(raw: string): { value: string | null; error: string | null } {
+function resolveEnvValue(
+	raw: string,
+	extraEnv?: Record<string, string>,
+): { value: string | null; error: string | null } {
 	if (raw.startsWith("!")) {
 		return { value: null, error: i18n.t("commandValueUnsupported") };
 	}
@@ -288,7 +322,7 @@ function resolveEnvValue(raw: string): { value: string | null; error: string | n
 			if (match === "$$") return "\0DOLLAR\0";
 			if (match === "$!") return "\0BANG\0";
 			const name = (braceName ?? plainName) as string;
-			const envValue = process.env[name];
+			const envValue = extraEnv?.[name] ?? process.env[name];
 			if (envValue === undefined) {
 				missing.push(name);
 				return "";
@@ -304,7 +338,7 @@ function resolveEnvValue(raw: string): { value: string | null; error: string | n
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
-	return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+	return value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
 }
 
 /** 扩展专用的推理默认值从 compat 提取，不作为请求兼容字段转发。 */
@@ -315,7 +349,7 @@ function modelThinking(providerCompat: Record<string, unknown> | undefined, disc
 		thinkingLevelMap: {
 			xhigh: null,
 			max: null,
-			...(asRecord(thinkingLevelMap) as ProviderModelConfig["thinkingLevelMap"]),
+			...(asRecord(thinkingLevelMap) as Model<Api>["thinkingLevelMap"]),
 		},
 		compat: { supportsDeveloperRole: false, ...compat },
 	};
@@ -388,109 +422,266 @@ export function buildModel(model: ModelMetadata, providerCompat?: Record<string,
 	};
 }
 
+/** 判断 store entry 是否归本扩展所有（避免误读、覆盖或删除 Pi 内置远端目录条目）。 */
+function isOwnedStoreEntry(stored: Readonly<ModelsStoreEntry> | undefined): stored is Readonly<DiscoveryStoreEntry> {
+	if (!stored || typeof stored !== "object") return false;
+	const fp = (stored as DiscoveryStoreEntry).discoveryFingerprint;
+	return typeof fp === "string" && fp.startsWith(STORE_FINGERPRINT_PREFIX);
+}
+
+/**
+ * 判断 store 槽位是否归其他来源（Pi 内置 provider 的 remote catalog、radius oauth、
+ * 或已存在无 discoveryFingerprint 的外部条目）所有。
+ */
+function isForeignStoreOwner(
+	providerId: string,
+	stored: Readonly<ModelsStoreEntry> | undefined,
+	entry?: DiscoveryProviderEntry,
+): boolean {
+	if (BUILTIN_PROVIDER_IDS.has(providerId) || entry?.oauth === "radius") return true;
+	if (!stored || typeof stored !== "object") return false;
+	return !isOwnedStoreEntry(stored);
+}
+
+/** 为返回给 Pi 的模型统一应用当前 provider 的 baseUrl 与 modelApis，确保手改 baseUrl 后推理地址同步生效。 */
+function applyProviderDefaults(
+	models: ProviderModelConfig[],
+	entry: ValidDiscoveryProviderEntry,
+): ProviderModelConfig[] {
+	const modelApis = isModelApis(entry.modelApis) ? entry.modelApis : undefined;
+	return applyModelApis(models, entry.api, modelApis).map((model) => ({
+		...model,
+		baseUrl: entry.baseUrl,
+	}));
+}
+
+/** 将基础模型列表包装为 Pi ModelsStoreEntry（使用 provider 默认 api，不持久化 modelApis 覆盖值）。 */
+function toStoreEntry(
+	entry: ValidDiscoveryProviderEntry,
+	models: readonly ProviderModelConfig[],
+	credential?: Credential,
+	checkedAt = Date.now(),
+): DiscoveryStoreEntry {
+	return {
+		discoveryFingerprint: providerFingerprint(entry, credential),
+		checkedAt,
+		models: models.map((model) => ({
+			...model,
+			api: entry.api as Api,
+			provider: entry.id,
+			baseUrl: entry.baseUrl,
+		})) as Model<Api>[],
+	};
+}
+
+/** 校验并还原 Pi ModelsStore 中的持久化条目；复用 canonicalizeModel + buildModel 保证与在线发现归一化一致。 */
+function restoreStoredModels(
+	entry: ValidDiscoveryProviderEntry,
+	stored: Readonly<ModelsStoreEntry> | undefined,
+	credential?: Credential,
+): ProviderModelConfig[] | undefined {
+	if (!isOwnedStoreEntry(stored)) return undefined;
+	if (stored.discoveryFingerprint !== providerFingerprint(entry, credential)) return undefined;
+	if (!Array.isArray(stored.models) || stored.models.length === 0) return undefined;
+	const restored = stored.models
+		.filter((model) => {
+			const record = asRecord(model);
+			return typeof record.provider !== "string" || record.provider === entry.id;
+		})
+		.map(canonicalizeModel)
+		.filter((meta): meta is ModelMetadata => meta !== undefined)
+		.map((meta) => buildModel(meta, entry.compat));
+	return restored.length > 0 ? restored : undefined;
+}
+
 /** 模型列表的完整 URL；未配置时沿用 {baseUrl}/models。 */
 function getModelsUrl(entry: DiscoveryProviderEntry): string {
 	return entry.modelsUrl || `${(entry.baseUrl ?? "").replace(/\/+$/, "")}/models`;
 }
 
-/** 请求模型列表并解析为模型配置；失败抛错（错误信息带原因） */
-async function fetchModels(
+interface PreparedFetchRequest {
+	url: string;
+	headers: Record<string, string>;
+}
+
+interface ResolvedDiscoveryAuth {
+	apiKey?: string;
+	env?: Record<string, string>;
+}
+
+/**
+ * 解析发现请求的鉴权凭据：
+ * 1. 优先使用 Pi 在 refreshModels(context) 中已解析传入的 context.credential
+ *    （已涵盖运行期 key、auth.json api_key/oauth 及自动刷新、models.json 的 $ENV_VAR 与 !command）；
+ * 2. 若直接收到未解析的 "!command" 字面量则拒绝发送；
+ * 3. 无 context.credential 时（直接调用 refreshModels 的测试场景）回落到 entry.apiKey。
+ */
+function resolveDiscoveryAuth(
+	entry: DiscoveryProviderEntry,
+	contextCredential?: Credential,
+): ResolvedDiscoveryAuth {
+	if (contextCredential) {
+		if (contextCredential.type === "oauth") {
+			return { apiKey: contextCredential.access || undefined };
+		}
+		if (contextCredential.type === "api_key") {
+			if (typeof contextCredential.key === "string" && contextCredential.key.startsWith("!")) {
+				throw new Error(`apiKey ${i18n.t("commandValueUnsupported")}`);
+			}
+			return { apiKey: contextCredential.key || undefined, env: contextCredential.env };
+		}
+	}
+
+	if (entry.apiKey !== undefined) {
+		const resolved = resolveEnvValue(entry.apiKey);
+		if (resolved.error) throw new Error(`apiKey ${resolved.error}`);
+		return { apiKey: resolved.value || undefined };
+	}
+
+	return {};
+}
+
+function prepareFetchRequest(
 	entry: DiscoveryProviderEntry,
 	notices: Notice[],
-): Promise<ProviderModelConfig[]> {
+	contextCredential?: Credential,
+): PreparedFetchRequest {
 	if (!entry.baseUrl) {
 		throw new Error(i18n.t("missingBaseUrl"));
 	}
+	const auth = resolveDiscoveryAuth(entry, contextCredential);
 	const headers: Record<string, string> = {};
 	for (const [key, rawValue] of Object.entries(entry.headers ?? {})) {
-		const resolved = resolveEnvValue(rawValue);
+		const resolved = resolveEnvValue(rawValue, auth.env);
 		if (resolved.error) {
 			notices.push({
 				level: "warning",
-				message: `${LOG_PREFIX} ${i18n.t("headerSkipped", { id: entry.id, key, reason: resolved.error })}`,
+				message: i18n.t("headerSkipped", { id: entry.id, key, reason: resolved.error }),
 			});
 			continue;
 		}
 		if (resolved.value !== null) headers[key] = resolved.value;
 	}
-	if (entry.apiKey !== undefined) {
-		const resolved = resolveEnvValue(entry.apiKey);
-		if (resolved.error) {
-			throw new Error(`apiKey ${resolved.error}`);
+	if (auth.apiKey) {
+		for (const existingKey of Object.keys(headers)) {
+			if (existingKey.toLowerCase() === "authorization") delete headers[existingKey];
 		}
-		if (resolved.value) {
-			headers.Authorization = `Bearer ${resolved.value}`;
-		}
+		headers.Authorization = `Bearer ${auth.apiKey}`;
 	}
-	const url = getModelsUrl(entry);
+	return { url: getModelsUrl(entry), headers };
+}
+
+/** 请求模型列表并解析为模型配置；组合超时与调用方 signal，错误消息中的 URL 自动脱敏。 */
+async function executeFetchRequest(
+	request: PreparedFetchRequest,
+	providerCompat: Record<string, unknown> | undefined,
+	signal?: AbortSignal,
+): Promise<ProviderModelConfig[]> {
+	if (signal?.aborted) throw abortError(signal);
+	const safeUrl = sanitizeUrlForNotice(request.url);
+	const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+	const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
 	let response: Response;
 	try {
-		response = await fetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+		response = await fetch(request.url, { headers: request.headers, signal: requestSignal });
 	} catch (err) {
-		throw new Error(i18n.t("fetchFailed", { url, reason: err instanceof Error ? err.message : String(err) }));
+		if (signal?.aborted) throw abortError(signal);
+		const rawReason = err instanceof Error ? err.message : String(err);
+		throw new Error(i18n.t("fetchFailed", { url: safeUrl, reason: sanitizeErrorReason(rawReason, request, safeUrl) }));
 	}
+	if (signal?.aborted) throw abortError(signal);
 	if (!response.ok) {
-		throw new Error(i18n.t("fetchHttpError", { url, status: response.status }));
+		throw new Error(i18n.t("fetchHttpError", { url: safeUrl, status: response.status }));
 	}
-	const payload: unknown = await response.json();
+	let payload: unknown;
+	try {
+		payload = await response.json();
+	} catch (err) {
+		if (signal?.aborted) throw abortError(signal);
+		const rawReason = err instanceof Error ? err.message : String(err);
+		throw new Error(i18n.t("fetchFailed", { url: safeUrl, reason: sanitizeErrorReason(rawReason, request, safeUrl) }));
+	}
+	if (signal?.aborted) throw abortError(signal);
 	const entries = Array.isArray(payload) ? payload : asRecord(payload).data;
 	const models = (Array.isArray(entries) ? entries : [])
 		.map(canonicalizeModel)
-		.filter((model) => model !== undefined)
-		.map((model) => buildModel(model, entry.compat));
+		.filter((model): model is ModelMetadata => model !== undefined)
+		.map((model) => buildModel(model, providerCompat));
 	if (models.length === 0) {
-		throw new Error(i18n.t("emptyModelList", { url }));
+		throw new Error(i18n.t("emptyModelList", { url: safeUrl }));
 	}
 	return models;
 }
 
-/** 缓存的是含 compat 的模型配置，只有 URL+apiKey+headers+compat 相同才可复用。 */
-type FetchCache = Map<string, Promise<ProviderModelConfig[]>>;
-
-function fetchWithCache(cache: FetchCache, entry: DiscoveryProviderEntry, notices: Notice[]): Promise<ProviderModelConfig[]> {
-	const cacheKey = JSON.stringify([getModelsUrl(entry), entry.apiKey ?? "", entry.headers ?? {}, entry.compat ?? {}]);
-	let pending = cache.get(cacheKey);
-	if (!pending) {
-		pending = fetchModels(entry, notices);
-		cache.set(cacheKey, pending);
-	}
-	return pending;
-}
-
-/** refreshModels 闭包共享的最近成功列表（缓存命中时即为缓存内容） */
-interface LastModelsState {
-	lastModels: ProviderModelConfig[];
+function notifyRegistrationSettled(runtime: DiscoveryRuntime, providerId: string): void {
+	const waiters = runtime.registrationWaiters.get(providerId);
+	if (!waiters) return;
+	runtime.registrationWaiters.delete(providerId);
+	for (const resolve of waiters) resolve();
 }
 
 /**
- * 构造 refreshModels：离线初始化返回最近成功列表（无记录则抛错，避免清空手写 models）；
- * 在线刷新强制重拉、更新最近列表并持久化缓存。
+ * 构造 refreshModels（本扩展唯一的发现与持久化入口）：
+ * - 每次刷新重读当前 models.json 配置，确保新凭据只发往当前配置的端点；
+ * - allowNetwork=false：从 context.stored 按指纹还原；无缓存返回 undefined，
+ *   保留 models.json 手写回退且不阻断后续 allowNetwork=true 阶段；
+ * - allowNetwork=true：用 Pi 传入的 context.credential 在线拉取，仅当 store 条目不属于其他来源时
+ *   通过 context.publish({ persist }) 持久化，全程遵守 context.signal。
  */
-function createRefreshModels(entry: DiscoveryProviderEntry, notices: Notice[], state: LastModelsState) {
-	return async (context: { allowNetwork: boolean }) => {
-		if (!context.allowNetwork) {
-			if (state.lastModels.length === 0) {
-				throw new Error(i18n.t("offlineNoCache"));
-			}
-			return applyModelApis(state.lastModels, entry.api!, isModelApis(entry.modelApis) ? entry.modelApis : undefined);
+function createRefreshModels(providerId: string, runtime: DiscoveryRuntime) {
+	// 记录本次两阶段刷新里离线阶段是否收到存储/运行期凭据，用于区分 models.json "!command" 与外部凭据覆盖。
+	let offlineSawCredential = false;
+	return async (context: RefreshModelsContext): Promise<ProviderModelConfig[]> => {
+		const signal = context.signal;
+		if (signal?.aborted) throw abortError(signal);
+
+		const entry = await readFreshProviderEntry(providerId, runtime);
+		if (signal?.aborted) throw abortError(signal);
+		if (!entry) {
+			notifyRegistrationSettled(runtime, providerId);
+			return undefined as unknown as ProviderModelConfig[];
 		}
-		const refreshed = await fetchModels(entry, notices);
-		state.lastModels = refreshed;
-		await persistCachedModels(entry, refreshed, notices);
-		return applyModelApis(refreshed, entry.api!, isModelApis(entry.modelApis) ? entry.modelApis : undefined);
+
+		if (!context.allowNetwork) {
+			offlineSawCredential = context.credential !== undefined;
+			try {
+				const restored = restoreStoredModels(entry, context.stored, context.credential);
+				return restored ? applyProviderDefaults(restored, entry) : (undefined as unknown as ProviderModelConfig[]);
+			} finally {
+				notifyRegistrationSettled(runtime, providerId);
+			}
+		}
+
+		const request = prepareFetchRequest(entry, runtime.pendingNotices, context.credential);
+		const refreshed = await executeFetchRequest(request, entry.compat, signal);
+		if (signal?.aborted) throw abortError(signal);
+
+		const applied = applyProviderDefaults(refreshed, entry);
+		const shouldPersist = !isForeignStoreOwner(providerId, context.stored, entry);
+		// models.json "!command" 在离线阶段无 context.credential，持久化时复用同一指纹输入以保证离线可恢复。
+		const storeCredential = entry.apiKey?.startsWith("!") && !offlineSawCredential ? undefined : context.credential;
+		const published = shouldPersist
+			? await context.publish({ persist: toStoreEntry(entry, refreshed, storeCredential) })
+			: await context.publish({});
+		if (signal?.aborted) throw abortError(signal);
+		if (published) {
+			runtime.onlineSuccessSeq.set(providerId, (runtime.onlineSuccessSeq.get(providerId) ?? 0) + 1);
+			runtime.lastOnlineModels.set(providerId, applied);
+		}
+		return applied;
 	};
 }
 
-/** 校验 baseUrl/api 齐备；缺失时推入警告并返回 false */
-function validateEntry(entry: DiscoveryProviderEntry, notices: Notice[]): entry is DiscoveryProviderEntry & { baseUrl: string; api: string } {
+/** 校验 baseUrl/api/modelApis 齐备且合法；无效时推入警告并返回 false */
+function validateEntry(entry: DiscoveryProviderEntry, notices: Notice[]): entry is ValidDiscoveryProviderEntry {
 	if (entry.modelApis !== undefined && !isModelApis(entry.modelApis)) {
-		notices.push({ level: "warning", message: `${LOG_PREFIX} ${entry.id}: ${i18n.t("invalidModelApis")}` });
+		notices.push({ level: "warning", message: `${entry.id}: ${i18n.t("invalidModelApis")}` });
 		return false;
 	}
 	if (!entry.baseUrl || !entry.api) {
 		notices.push({
 			level: "warning",
-			message: `${LOG_PREFIX} ${entry.id}: ${i18n.t("missingConfig", { field: !entry.baseUrl ? "baseUrl" : "api" })}`,
+			message: `${entry.id}: ${i18n.t("missingConfig", { field: !entry.baseUrl ? "baseUrl" : "api" })}`,
 		});
 		return false;
 	}
@@ -498,75 +689,126 @@ function validateEntry(entry: DiscoveryProviderEntry, notices: Notice[]): entry 
 }
 
 /**
- * 对单个 provider 执行模型发现并注册（成功带 models，失败保留手写回退）。
- * 启动期缓存未命中时与 /config:model-discovery、/config:model-discovery-refresh 命令共用；
- * 运行期调用立即生效，无需 /reload。
- * 成功时持久化模型缓存；返回发现的模型列表（失败为 null），消息写入 notices。
- * 注意：本函数不再主动输出“发现成功”信息；调用方按需自行 notify，
- * 避免启动期自动打印模型列表占用会话空间。
+ * 确保 provider 已向 Pi 注册；若已注册且 baseUrl/api 未变则仅热更新 entries。
+ * 运行期新注册或变更 baseUrl/api 时，等待其伴随的离线刷新落地，
+ * 防止随后的在线刷新被 Pi registerProvider 触发的 rebuildProviders/clearProviders 中断。
  */
-async function discoverAndRegister(
-	pi: ExtensionAPI,
-	entry: DiscoveryProviderEntry,
-	fetchCache: FetchCache,
-	notices: Notice[],
-): Promise<{ count: number; models: ProviderModelConfig[] } | null> {
-	if (!validateEntry(entry, notices)) return null;
-	const state: LastModelsState = { lastModels: [] };
-	const refreshModels = createRefreshModels(entry, notices, state);
-	try {
-		const models = await fetchWithCache(fetchCache, entry, notices);
-		state.lastModels = models;
-		pi.registerProvider(entry.id, {
-			baseUrl: entry.baseUrl,
-			api: entry.api as Api,
-			models: applyModelApis(models, entry.api, isModelApis(entry.modelApis) ? entry.modelApis : undefined),
-			refreshModels,
-		});
-		await persistCachedModels(entry, models, notices);
-		return { count: models.length, models };
-	} catch (err) {
-		const reason = err instanceof Error ? err.message : String(err);
-		notices.push({
-			level: "warning",
-			message: `${LOG_PREFIX} ${i18n.t("discoveryFailed", { id: entry.id, reason })}`,
-		});
-		pi.registerProvider(entry.id, {
-			baseUrl: entry.baseUrl,
-			api: entry.api as Api,
-			refreshModels,
-		});
-		return null;
+async function ensureRegistered(options: {
+	pi: ExtensionAPI;
+	entry: ValidDiscoveryProviderEntry;
+	runtime: DiscoveryRuntime;
+	waitForSync?: boolean;
+}): Promise<void> {
+	const { pi, entry, runtime, waitForSync } = options;
+	runtime.entries.set(entry.id, entry);
+	const existing = runtime.registeredSpecs.get(entry.id);
+	if (existing && existing.baseUrl === entry.baseUrl && existing.api === entry.api) {
+		return;
 	}
-}
-
-/** 缓存命中路径：直接用持久化的模型列表注册，不请求网络 */
-function registerFromCache(
-	pi: ExtensionAPI,
-	entry: DiscoveryProviderEntry,
-	models: ProviderModelConfig[],
-	notices: Notice[],
-): void {
-	if (!validateEntry(entry, notices)) return;
-	// 旧缓存含硬编码的 xhigh/max，启动时按当前 provider 配置重建，保持离线可用。
-	models = models.map((model) => ({
-		...model,
-		...modelThinking(entry.compat, typeof model?.reasoning === "boolean" ? model.reasoning : undefined),
-	}));
-	const state: LastModelsState = { lastModels: models };
-	const refreshModels = createRefreshModels(entry, notices, state);
+	let settledPromise: Promise<void> | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	if (waitForSync) {
+		settledPromise = new Promise<void>((resolve) => {
+			const done = () => {
+				if (timer) clearTimeout(timer);
+				resolve();
+			};
+			const list = runtime.registrationWaiters.get(entry.id) ?? [];
+			list.push(done);
+			runtime.registrationWaiters.set(entry.id, list);
+			timer = setTimeout(() => {
+				const current = runtime.registrationWaiters.get(entry.id);
+				if (current) {
+					const next = current.filter((fn) => fn !== done);
+					if (next.length > 0) runtime.registrationWaiters.set(entry.id, next);
+					else runtime.registrationWaiters.delete(entry.id);
+				}
+				resolve();
+			}, REGISTRATION_SYNC_WAIT_MS);
+		});
+	}
+	runtime.registeredSpecs.set(entry.id, { baseUrl: entry.baseUrl, api: entry.api });
 	pi.registerProvider(entry.id, {
 		baseUrl: entry.baseUrl,
 		api: entry.api as Api,
-		models: applyModelApis(models, entry.api, isModelApis(entry.modelApis) ? entry.modelApis : undefined),
-		refreshModels,
+		refreshModels: createRefreshModels(entry.id, runtime),
 	});
+	if (settledPromise) await settledPromise;
+}
+
+interface RefreshOutcome {
+	entry: ValidDiscoveryProviderEntry;
+	models: ProviderModelConfig[] | null;
+	error?: string;
 }
 
 /**
- * 把带 discoverModels 标记的 provider 转成面板读的形态。
- * 面板不直接碰磁盘，改完由 persistProvider 写回 models.json。
+ * 统一的显式刷新调度器（供 /config:model-discovery-refresh 与配置面板动作共用）：
+ * 全部合法 provider 统一直走 Pi 原生 ctx.modelRegistry.refresh({ providers, allowNetwork: true, force: true })，
+ * 通过 onlineSuccessSeq 确认真实在线发布成功，避免 Pi 跳过无鉴权 provider 或刷新被取代时误报成功。
  */
+async function refreshProviders(options: {
+	pi: ExtensionAPI;
+	rawEntries: readonly DiscoveryProviderEntry[];
+	runtime: DiscoveryRuntime;
+	ctx?: CommandCtx;
+	notices: Notice[];
+	signal?: AbortSignal;
+}): Promise<Map<string, RefreshOutcome>> {
+	const { pi, rawEntries, runtime, ctx, notices, signal } = options;
+	const outcomes = new Map<string, RefreshOutcome>();
+	const validEntries: ValidDiscoveryProviderEntry[] = [];
+
+	for (const raw of rawEntries) {
+		if (!validateEntry(raw, notices)) continue;
+		validEntries.push(raw);
+		await ensureRegistered({ pi, entry: raw, runtime, waitForSync: Boolean(ctx?.modelRegistry?.refresh) });
+	}
+	if (signal?.aborted || validEntries.length === 0) return outcomes;
+
+	if (!ctx?.modelRegistry?.refresh) {
+		for (const entry of validEntries) {
+			const reason = i18n.t("refreshSkipped");
+			notices.push({ level: "warning", message: i18n.t("discoveryFailed", { id: entry.id, reason }) });
+			outcomes.set(entry.id, { entry, models: null, error: reason });
+		}
+		return outcomes;
+	}
+
+	const beforeSeq = new Map<string, number>();
+	for (const entry of validEntries) {
+		beforeSeq.set(entry.id, runtime.onlineSuccessSeq.get(entry.id) ?? 0);
+	}
+
+	const result = await ctx.modelRegistry.refresh({
+		providers: validEntries.map((entry) => entry.id),
+		allowNetwork: true,
+		force: true,
+		signal,
+	});
+	if (result.aborted || signal?.aborted) return outcomes;
+
+	for (const entry of validEntries) {
+		const err = result.errors.get(entry.id);
+		if (err) {
+			const reason = sanitizeRefreshError(err);
+			notices.push({ level: "warning", message: i18n.t("discoveryFailed", { id: entry.id, reason }) });
+			outcomes.set(entry.id, { entry, models: null, error: reason });
+			continue;
+		}
+		const afterSeq = runtime.onlineSuccessSeq.get(entry.id) ?? 0;
+		const publishedModels = runtime.lastOnlineModels.get(entry.id);
+		if (afterSeq > (beforeSeq.get(entry.id) ?? 0) && publishedModels) {
+			outcomes.set(entry.id, { entry, models: publishedModels });
+		} else {
+			const reason = i18n.t("refreshSkipped");
+			notices.push({ level: "warning", message: i18n.t("discoveryFailed", { id: entry.id, reason }) });
+			outcomes.set(entry.id, { entry, models: null, error: reason });
+		}
+	}
+	return outcomes;
+}
+
 function toPanelProvider(entry: DiscoveryProviderEntry): PanelProvider {
 	return {
 		id: entry.id,
@@ -579,17 +821,12 @@ function toPanelProvider(entry: DiscoveryProviderEntry): PanelProvider {
 	};
 }
 
-/** 读取当前 models.json 里所有带发现标记的 provider，供面板渲染。 */
 async function readPanelProviders(): Promise<{ providers: PanelProvider[]; error: string | null }> {
 	const { data, error } = await readModelsFile();
 	if (error) return { providers: [], error };
 	return { providers: pickDiscoveryProviders(data).map(toPanelProvider), error: null };
 }
 
-/**
- * 面板改一个 provider 的字段后写回 models.json。
- * 沿用原条目的其余字段（headers/compat 等面板不管的键），只覆盖面板可编辑字段。
- */
 async function persistProvider(provider: PanelProvider): Promise<{ backup: string }> {
 	const { data, error } = await readModelsFile();
 	if (error) throw new Error(error);
@@ -610,7 +847,6 @@ async function persistProvider(provider: PanelProvider): Promise<{ backup: strin
 	return writeModelsFile(data);
 }
 
-/** 新增 provider 时写入 models.json 的条目。 */
 async function persistNewProvider(provider: PanelProvider): Promise<{ backup: string }> {
 	const { data, error } = await readModelsFile();
 	if (error) throw new Error(error);
@@ -628,7 +864,6 @@ async function persistNewProvider(provider: PanelProvider): Promise<{ backup: st
 	return writeModelsFile(data);
 }
 
-/** 从 models.json 删掉一个 provider 条目。 */
 async function deleteProvider(id: string): Promise<{ backup: string }> {
 	const { data, error } = await readModelsFile();
 	if (error) throw new Error(error);
@@ -638,70 +873,64 @@ async function deleteProvider(id: string): Promise<{ backup: string }> {
 	return writeModelsFile(data);
 }
 
-/**
- * 用 models.json 当前内容重新注册一个 provider，行为与启动期一致：
- * 指纹命中缓存就直接注册缓存里的模型，不请求网络；否则走在线发现。
- */
+/** 面板字段改动后按当前 models.json 同步 provider：指纹未变走离线恢复，否则重新在线发现。 */
 async function reloadProvider(options: {
-	/** 扩展 API，用来注册或注销 provider。 */
 	pi: ExtensionAPI;
-	/** models.json 中读到的 provider 条目。 */
 	entry: DiscoveryProviderEntry;
-	/** 本次会话共享的 /models 请求缓存。 */
-	fetchCache: FetchCache;
-	/** 收集过程中产生的提示，由调用方决定发给谁。 */
+	runtime: DiscoveryRuntime;
 	notices: Notice[];
+	ctx?: CommandCtx;
 }): Promise<void> {
-	const { pi, entry, fetchCache, notices } = options;
+	const { pi, entry, runtime, notices, ctx } = options;
 	if (entry.discoverModels === false) {
+		runtime.entries.delete(entry.id);
+		runtime.registeredSpecs.delete(entry.id);
 		pi.unregisterProvider(entry.id);
+		if (ctx?.modelRegistry?.refresh) {
+			await ctx.modelRegistry.refresh({ providers: [entry.id], allowNetwork: false });
+		}
 		return;
 	}
-	const cache = await readCache(notices);
-	const cached = cache.providers[entry.id];
-	if (
-		cached &&
-		cached.fingerprint === providerFingerprint(entry) &&
-		Array.isArray(cached.models) &&
-		cached.models.length > 0
-	) {
-		registerFromCache(pi, entry, cached.models, notices);
-		return;
+	if (!validateEntry(entry, notices)) return;
+	const previousEntry = runtime.entries.get(entry.id);
+	const fingerprintUnchanged = previousEntry !== undefined
+		&& providerFingerprint(previousEntry) === providerFingerprint(entry);
+
+	await ensureRegistered({ pi, entry, runtime, waitForSync: Boolean(ctx?.modelRegistry?.refresh) });
+
+	if (fingerprintUnchanged && ctx?.modelRegistry?.refresh) {
+		await ctx.modelRegistry.refresh({ providers: [entry.id], allowNetwork: false });
+		if (ctx.modelRegistry.getAll().some((m) => m.provider === entry.id)) return;
 	}
-	await discoverAndRegister(pi, entry, fetchCache, notices);
+
+	await refreshProviders({ pi, rawEntries: [entry], runtime, ctx, notices, signal: ctx?.signal });
 }
 
-/** 按 id 从 models.json 现读一个 provider 条目；没有发现标记时返回 undefined。 */
 async function readProviderEntry(id: string): Promise<DiscoveryProviderEntry | undefined> {
 	const { data } = await readModelsFile();
 	return pickDiscoveryProviders(data).find((entry) => entry.id === id);
 }
 
 /** /config:model-discovery 交互式配置命令；旧名称保留为兼容别名。 */
-function registerDiscoveryCommand(pi: ExtensionAPI, fetchCache: FetchCache, sink: NoticeSink) {
-	/** 面板读 provider 列表、写回 models.json，并把改动即时注册到运行期。 */
+function registerDiscoveryCommand(
+	pi: ExtensionAPI,
+	runtime: DiscoveryRuntime,
+	sink: NoticeSink,
+) {
 	const openPanel = async (ctx: CommandCtx): Promise<void> => {
 		const first = await readPanelProviders();
 		if (first.error) {
-			sink({ level: "error", message: `${LOG_PREFIX} ${first.error}` }, ctx);
+			sink({ level: "error", message: first.error }, ctx);
 			return;
 		}
 		let providers = first.providers;
-		/**
-		 * 变更队列。
-		 *
-		 * SettingsList 的 onChange 是同步回调，无法 await，所以写盘+重新注册按顺序排成一条链；
-		 * 面板关闭后等这条链清空，保证最后一次改动已落盘并已注册（不静默丢改动）。
-		 */
 		let pendingChange: Promise<void> = Promise.resolve();
-		/** 把一个变更追加到队尾，保证先后顺序与面板操作一致。 */
 		const enqueue = (change: () => Promise<void>): void => {
 			pendingChange = pendingChange.then(change);
 		};
 		await openDiscoveryPanel(ctx, {
 			getProviders: () => providers,
 			onProviderChange: (provider) => {
-				// 面板下一次读到的必须是刚改过的值，所以内存副本同步更新，落盘排队跟上。
 				providers = providers.map((current) => (current.id === provider.id ? provider : current));
 				enqueue(async () => {
 					const notices: Notice[] = [];
@@ -710,17 +939,21 @@ function registerDiscoveryCommand(pi: ExtensionAPI, fetchCache: FetchCache, sink
 					} catch (err) {
 						flushNotices(ctx, [{
 							level: "error",
-							message: `${LOG_PREFIX} ${err instanceof Error ? err.message : String(err)}`,
+							message: err instanceof Error ? err.message : String(err),
 						}]);
 						return;
 					}
 					const entry = await readProviderEntry(provider.id);
 					if (!entry) {
+						runtime.entries.delete(provider.id);
+						runtime.registeredSpecs.delete(provider.id);
 						pi.unregisterProvider(provider.id);
+						if (ctx.modelRegistry?.refresh) {
+							await ctx.modelRegistry.refresh({ providers: [provider.id], allowNetwork: false });
+						}
 					} else {
-						await reloadProvider({ pi, entry, fetchCache, notices });
+						await reloadProvider({ pi, entry, runtime, notices, ctx });
 					}
-					// 面板行上的当前值来自本地副本，网络提示照常发出来，不静默降级。
 					flushNotices(ctx, notices);
 				});
 			},
@@ -729,11 +962,10 @@ function registerDiscoveryCommand(pi: ExtensionAPI, fetchCache: FetchCache, sink
 			},
 			onProviderAdd: (provider) => {
 				providers = [...providers, provider];
-				enqueue(() => addProviderFromPanel({ pi, ctx, provider, fetchCache, sink }));
+				enqueue(() => addProviderFromPanel({ pi, ctx, provider, runtime, sink }));
 			},
 			actions: {
 				rediscover: (provider) => {
-					// 也走同一条队列：保证“改字段”与“立即重新发现”不会交叠写盘。
 					enqueue(async () => {
 						const entry = await readProviderEntry(provider.id) ?? {
 							id: provider.id,
@@ -744,28 +976,37 @@ function registerDiscoveryCommand(pi: ExtensionAPI, fetchCache: FetchCache, sink
 							name: provider.name || undefined,
 						};
 						const notices: Notice[] = [];
-						const result = await discoverAndRegister(pi, entry, fetchCache, notices);
+						const outcomes = await refreshProviders({
+							pi,
+							rawEntries: [entry],
+							runtime,
+							ctx,
+							notices,
+							signal: ctx.signal,
+						});
 						flushNotices(ctx, notices);
-						if (result) {
-							sink({ level: "info", message: i18n.t("rediscovered", { id: provider.id, count: result.count }) }, ctx);
+						const outcome = outcomes.get(provider.id);
+						if (outcome?.models) {
+							sink({ level: "info", message: i18n.t("rediscovered", { id: provider.id, count: outcome.models.length }) }, ctx);
 						}
 					});
 					return pendingChange;
 				},
 				remove: async (provider) => {
-					/** 删除结果；由队列里的那段代码写入。 */
 					let removed = false;
 					enqueue(async () => {
 						try {
 							const { backup } = await deleteProvider(provider.id);
+							runtime.entries.delete(provider.id);
+							runtime.registeredSpecs.delete(provider.id);
 							pi.unregisterProvider(provider.id);
-							const notices: Notice[] = [];
-							await removeCachedModels(provider.id, notices);
-							flushNotices(ctx, notices);
+							if (ctx.modelRegistry?.refresh) {
+								await ctx.modelRegistry.refresh({ providers: [provider.id], allowNetwork: false });
+							}
 							sink({ level: "info", message: i18n.t("removed", { id: provider.id, backup }) }, ctx);
 							removed = true;
 						} catch (err) {
-							sink({ level: "error", message: `${LOG_PREFIX} ${err instanceof Error ? err.message : String(err)}` }, ctx);
+							sink({ level: "error", message: err instanceof Error ? err.message : String(err) }, ctx);
 						}
 					});
 					await pendingChange;
@@ -773,7 +1014,6 @@ function registerDiscoveryCommand(pi: ExtensionAPI, fetchCache: FetchCache, sink
 				},
 			},
 		});
-		// 面板已关，但队列里可能还有写盘与重新注册；等它们完成再返回。
 		await pendingChange;
 	};
 
@@ -790,14 +1030,18 @@ function registerDiscoveryCommand(pi: ExtensionAPI, fetchCache: FetchCache, sink
 }
 
 /** /config:model-discovery-refresh 强制刷新命令；旧名称保留为兼容别名。 */
-function registerRefreshCommand(pi: ExtensionAPI, sink: NoticeSink) {
+function registerRefreshCommand(
+	pi: ExtensionAPI,
+	runtime: DiscoveryRuntime,
+	sink: NoticeSink,
+) {
 	const command = {
 		description: i18n.t("refreshDescription"),
 		handler: async (_args, ctx) => {
 			if (!ctx.hasUI) return;
 			const { data, error } = await readModelsFile();
 			if (error) {
-				sink({ level: "error", message: `${LOG_PREFIX} ${error}` }, ctx);
+				sink({ level: "error", message: error }, ctx);
 				return;
 			}
 			const providers = pickDiscoveryProviders(data);
@@ -805,18 +1049,30 @@ function registerRefreshCommand(pi: ExtensionAPI, sink: NoticeSink) {
 				sink({ level: "info", message: i18n.t("refreshEmpty") }, ctx);
 				return;
 			}
-			// 每次刷新用新的请求级缓存：同模型列表 URL 的 provider 仍共享请求，但不复用启动期结果
-			const fetchCache: FetchCache = new Map();
+			const notices: Notice[] = [];
+			const outcomes = await refreshProviders({
+				pi,
+				rawEntries: providers,
+				runtime,
+				ctx,
+				notices,
+				signal: ctx.signal,
+			});
+			for (const notice of notices) sink(notice, ctx);
+			if (ctx.signal?.aborted) return;
+
 			let ok = 0;
 			for (const entry of providers) {
-				const notices: Notice[] = [];
-				const result = await discoverAndRegister(pi, entry, fetchCache, notices);
-				for (const notice of notices) sink(notice, ctx);
-				if (result) {
+				const outcome = outcomes.get(entry.id);
+				if (outcome?.models) {
 					sink(
 						{
 							level: "info",
-							message: `${LOG_PREFIX} ${i18n.t("discoveredInfo", { id: entry.id, count: result.count, models: result.models.map((m) => m.id).join(", ") })}`,
+							message: i18n.t("discoveredInfo", {
+								id: entry.id,
+								count: outcome.models.length,
+								models: outcome.models.map((m) => m.id).join(", "),
+							}),
 						},
 						ctx,
 					);
@@ -839,94 +1095,81 @@ function registerRefreshCommand(pi: ExtensionAPI, sink: NoticeSink) {
 
 type CommandCtx = Parameters<Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]>[1];
 
-/** 将收集到的 Notice 逐条经来源包装后 flush 到 UI */
 function flushNotices(ctx: CommandCtx, notices: Notice[]): void {
 	for (const notice of notices) notifyWithSource({ ctx, source: NOTICE_SOURCE, level: notice.level, message: notice.message });
 }
 
-/** /config:model-discovery 新增 provider：写回 models.json 后立刻做首次发现。 */
 async function addProviderFromPanel(options: {
-	/** 扩展 API。 */
 	pi: ExtensionAPI;
-	/** 命令上下文，用来发提示。 */
 	ctx: CommandCtx;
-	/** 面板里填好的新 provider。 */
 	provider: PanelProvider;
-	/** 本次会话共享的 /models 请求缓存。 */
-	fetchCache: FetchCache;
-	/** 提示出口。 */
+	runtime: DiscoveryRuntime;
 	sink: NoticeSink;
 }): Promise<void> {
-	const { pi, ctx, provider, fetchCache, sink } = options;
+	const { pi, ctx, provider, runtime, sink } = options;
 	try {
 		const { backup } = await persistNewProvider(provider);
 		sink({ level: "info", message: i18n.t("written", { backup }) }, ctx);
 	} catch (err) {
-		sink({ level: "error", message: `${LOG_PREFIX} ${err instanceof Error ? err.message : err}` }, ctx);
+		sink({ level: "error", message: err instanceof Error ? err.message : String(err) }, ctx);
 		return;
 	}
+	const entry: DiscoveryProviderEntry = {
+		id: provider.id,
+		name: provider.name || undefined,
+		baseUrl: provider.baseUrl,
+		apiKey: provider.apiKey || undefined,
+		api: provider.api,
+		modelApis: provider.modelApis,
+	};
 	const notices: Notice[] = [];
-	const result = await discoverAndRegister(
+	const outcomes = await refreshProviders({
 		pi,
-		{
-			id: provider.id,
-			name: provider.name || undefined,
-			baseUrl: provider.baseUrl,
-			apiKey: provider.apiKey || undefined,
-			api: provider.api,
-			modelApis: provider.modelApis,
-		},
-		fetchCache,
+		rawEntries: [entry],
+		runtime,
+		ctx,
 		notices,
-	);
+		signal: ctx.signal,
+	});
 	flushNotices(ctx, notices);
-	if (result) {
-		sink({ level: "info", message: i18n.t("discovered", { id: provider.id, count: result.count }) }, ctx);
+	const outcome = outcomes.get(provider.id);
+	if (outcome?.models) {
+		sink({ level: "info", message: i18n.t("discovered", { id: provider.id, count: outcome.models.length }) }, ctx);
 	} else {
 		sink({ level: "warning", message: i18n.t("firstFailed", { id: provider.id }) }, ctx);
 	}
 }
 
 export default async function (pi: ExtensionAPI) {
-	// 提示画成会话区里的带底色消息块；渲染器在本包这个模块实例里注册一次。
 	installNoticeRenderer(pi);
-	// 加载期没有 ctx，消息统一收集，session_start 时 flush（运行期后续追加的也会在下个 session 补发）
-	const pendingNotices: Notice[] = [];
-	// 有 UI 时走统一来源包装；无 UI 时退到日志前缀，不静默丢掉提示
+	const runtime: DiscoveryRuntime = {
+		entries: new Map(),
+		registeredSpecs: new Map(),
+		registrationWaiters: new Map(),
+		onlineSuccessSeq: new Map(),
+		lastOnlineModels: new Map(),
+		pendingNotices: [],
+	};
 	const sink: NoticeSink = (notice, ctx) => {
 		if (ctx) notifyWithSource({ ctx, source: NOTICE_SOURCE, level: notice.level, message: notice.message });
-		else pendingNotices.push(notice);
+		else runtime.pendingNotices.push(notice);
 	};
 	const { data, error } = await readModelsFile();
 	if (error) {
-		pendingNotices.push({ level: "warning", message: `${LOG_PREFIX} ${error}` });
+		runtime.pendingNotices.push({ level: "warning", message: error });
 	}
 	const providers = pickDiscoveryProviders(data);
-	const fetchCache: FetchCache = new Map();
 
-	if (providers.length > 0) {
-		const cache = await readCache(pendingNotices);
-		for (const entry of providers) {
-			const cached = cache.providers[entry.id];
-			if (
-				cached &&
-				cached.fingerprint === providerFingerprint(entry) &&
-				Array.isArray(cached.models) &&
-				cached.models.length > 0
-			) {
-				registerFromCache(pi, entry, cached.models, pendingNotices);
-			} else {
-				await discoverAndRegister(pi, entry, fetchCache, pendingNotices);
-				// 启动期缓存未命中时保持静默，不打印模型列表
-			}
-		}
+	for (const entry of providers) {
+		if (!validateEntry(entry, runtime.pendingNotices)) continue;
+		await ensureRegistered({ pi, entry, runtime, waitForSync: false });
 	}
 
-	registerDiscoveryCommand(pi, fetchCache, sink);
-	registerRefreshCommand(pi, sink);
+	registerDiscoveryCommand(pi, runtime, sink);
+	registerRefreshCommand(pi, runtime, sink);
 
 	pi.on("session_start", (_event, ctx) => {
-		for (const notice of pendingNotices.splice(0)) {
+		for (const notice of runtime.pendingNotices.splice(0)) {
 			notifyWithSource({ ctx, source: NOTICE_SOURCE, level: notice.level, message: notice.message });
 		}
 	});
