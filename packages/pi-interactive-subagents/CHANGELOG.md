@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.17.0](https://github.com/maplezzk/pi-extensions/compare/pi-interactive-subagents-v3.16.8...pi-interactive-subagents-v3.17.0) (2026-12-19)
+
+
+### Features
+
+* 为自主子 Agent 增加压缩后交付提醒和等待超时保护 ([f3c351e](https://github.com/maplezzk/pi-extensions/commit/f3c351e25534f1c10e7ae905d9b21961dd299db5))
+* 为自主子 Agent 增加压缩后交付提醒和等待超时保护 ([66cb5ce](https://github.com/maplezzk/pi-extensions/commit/66cb5cef2966abfa55ef35794b3020645c052932))
+* 支持为 Pi 子会话配置内置扩展 ([376f944](https://github.com/maplezzk/pi-extensions/commit/376f944e048cd95950e27ee3265a1fcd6c2bc5a9))
+* 支持为 Pi 子会话配置内置扩展 ([cbbe095](https://github.com/maplezzk/pi-extensions/commit/cbbe095600541a4113afce39b35d362d3f9e9cc2))
+
 ## [3.16.8](https://github.com/maplezzk/pi-extensions/compare/pi-interactive-subagents-v3.16.7...pi-interactive-subagents-v3.16.8) (2026-11-09)
 
 

@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.1](https://github.com/maplezzk/pi-extensions/compare/pi-models-discovery-v1.8.0...pi-models-discovery-v1.8.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **pi-models-discovery:** preserve offline restore for models.json !command apiKey ([4a4d239](https://github.com/maplezzk/pi-extensions/commit/4a4d239069527873fbc7ce3eab8d6864191900d6))
+
 ## [1.8.0](https://github.com/maplezzk/pi-extensions/compare/pi-models-discovery-v1.7.0...pi-models-discovery-v1.8.0) (2026-11-06)
 
 

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.9.2](https://github.com/maplezzk/pi-extensions/compare/pi-session-tools-v0.9.1...pi-session-tools-v0.9.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* 强制压缩跨进程恢复后保留门禁并还原原有工具 ([0c704ac](https://github.com/maplezzk/pi-extensions/commit/0c704ac7f6d43100541b2c3e8c6bc90be68b99a6))
+* 强制压缩跨进程恢复后保留门禁并还原原有工具 ([21f468e](https://github.com/maplezzk/pi-extensions/commit/21f468ee8d405d5ba4e10334c7a6b2ff73e70f25))
+
+
+### Performance Improvements
+
+* 单次扫描会话锚点，隔离待提交摘要并补齐压缩性质测试 ([3e20024](https://github.com/maplezzk/pi-extensions/commit/3e20024ae8b4b5886da522d4745117b767b7a236))
+* 单次扫描会话锚点，隔离待提交摘要并补齐压缩性质测试 ([71612ea](https://github.com/maplezzk/pi-extensions/commit/71612ea7198fb234f35f89d4d4902a03b3f75093))
+
 ## [0.9.1](https://github.com/maplezzk/pi-extensions/compare/pi-session-tools-v0.9.0...pi-session-tools-v0.9.1) (2026-11-09)
 
 
