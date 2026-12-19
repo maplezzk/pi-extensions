@@ -331,11 +331,15 @@ const EXTENSION_ENTRY_SUFFIXES = [".ts", ".js", ".mjs", ".cjs"] as const;
 const EXTENSION_DECLARATION_SUFFIX = ".d.ts";
 const EXTENSION_INDEX_FILE_NAMES = ["index.ts", "index.js", "index.mjs", "index.cjs"] as const;
 
+// 面板列出 Pi 已公开的内置扩展；手动填写的新名称由子进程中的 Pi 识别。
+const BUILTIN_EXTENSION_NAMES = ["codemode", "tool-search", "mcp", "llama.cpp"] as const;
+const EXTENSION_SOURCE_BUILTIN = "builtin" as const;
 const EXTENSION_SOURCE_PROJECT = "project" as const;
 const EXTENSION_SOURCE_GLOBAL = "global" as const;
 const EXTENSION_SOURCE_CONFIGURED = "configured" as const;
 
 type SubagentExtensionCandidateSource =
+  | typeof EXTENSION_SOURCE_BUILTIN
   | typeof EXTENSION_SOURCE_PROJECT
   | typeof EXTENSION_SOURCE_GLOBAL
   | typeof EXTENSION_SOURCE_CONFIGURED;
@@ -358,11 +362,16 @@ function isExtensionEntry(fileName: string): boolean {
   return EXTENSION_ENTRY_SUFFIXES.some((suffix) => fileName.endsWith(suffix)) && !fileName.endsWith(EXTENSION_DECLARATION_SUFFIX);
 }
 
-/** Resolve an extension path from the user config against the Pi agent directory. */
+function isBuiltinExtension(value: string): boolean {
+  return /^builtin:[\w.-]+$/.test(value);
+}
+
+// 内置扩展是 Pi 标识符，不是文件路径；发现、勾选与启动使用相同的键。
 function resolveSubagentExtensionPath(extensionPath: string, agentDir = getAgentConfigDir()): string {
+  if (isBuiltinExtension(extensionPath)) return extensionPath;
   if (extensionPath === "~") return homedir();
   if (extensionPath.startsWith(HOME_PREFIX)) return join(homedir(), extensionPath.slice(HOME_PREFIX.length));
-  return isAbsolute(extensionPath) ? extensionPath : join(agentDir, extensionPath);
+  return resolve(agentDir, extensionPath);
 }
 
 /** Read the Pi extension manifest fields needed to discover an installed entrypoint. */
@@ -388,7 +397,7 @@ function readExtensionManifest(extensionDir: string): { name?: string; extension
 /** Discover extension entrypoints in one Pi extension root without throwing on stale installs. */
 function discoverExtensionRoot(
   root: string,
-  source: Exclude<SubagentExtensionCandidateSource, "configured">,
+  source: typeof EXTENSION_SOURCE_PROJECT | typeof EXTENSION_SOURCE_GLOBAL,
 ): SubagentExtensionCandidate[] {
   if (!existsSync(root)) return [];
 
@@ -458,16 +467,20 @@ export function discoverSubagentExtensionCandidates(params: {
 } = {}): SubagentExtensionCandidate[] {
   const cwd = params.cwd ?? process.cwd();
   const agentDir = params.agentDir ?? getAgentConfigDir();
-  const candidates = [
+  const builtins = new Set(BUILTIN_EXTENSION_NAMES.map((name) => `builtin:${name}`));
+  const configured = params.configured ?? loadSubagentExtensionsConfig().extensions;
+  for (const entry of configured) {
+    if (isBuiltinExtension(entry)) builtins.add(entry);
+  }
+  const candidates: SubagentExtensionCandidate[] = [
+    ...Array.from(builtins, (path) => ({ path, label: path, source: EXTENSION_SOURCE_BUILTIN })),
     ...discoverExtensionRoot(join(cwd, ...PROJECT_EXTENSIONS_DIR), EXTENSION_SOURCE_PROJECT),
     ...discoverExtensionRoot(join(agentDir, GLOBAL_EXTENSIONS_DIR), EXTENSION_SOURCE_GLOBAL),
   ];
-  const known = new Set(candidates.map((candidate) => resolve(candidate.path)));
-  const configured = params.configured ?? loadSubagentExtensionsConfig().extensions;
+  const known = new Set(candidates.map((candidate) => candidate.path));
 
   for (const configuredPath of configured) {
-    const resolvedPath = resolveSubagentExtensionPath(configuredPath, agentDir);
-    const key = resolve(resolvedPath);
+    const key = resolveSubagentExtensionPath(configuredPath, agentDir);
     if (known.has(key)) continue;
     candidates.push({
       path: key,
@@ -481,11 +494,18 @@ export function discoverSubagentExtensionCandidates(params: {
   return candidates;
 }
 
-/** Load and resolve explicitly configured child-session extension paths that still exist. */
+// 用解析后的标识去重，保存时保留用户输入的相对路径和 ~/ 写法。
+function selectedExtensions(entries: readonly string[]): Map<string, string> {
+  const selected = new Map<string, string>();
+  for (const entry of entries) {
+    const key = resolveSubagentExtensionPath(entry);
+    if (isBuiltinExtension(key) || existsSync(key)) selected.set(key, entry);
+  }
+  return selected;
+}
+
 function getConfiguredSubagentExtensions(): string[] {
-  return loadSubagentExtensionsConfig().extensions
-    .map((extensionPath) => resolveSubagentExtensionPath(extensionPath))
-    .filter((extensionPath) => existsSync(extensionPath));
+  return [...selectedExtensions(loadSubagentExtensionsConfig().extensions).keys()];
 }
 
 /** Build the no-discovery flag and explicit extensions for a child Pi command. */
@@ -1499,6 +1519,7 @@ function getSubagentExtensionsArgumentCompletions(argumentPrefix: string) {
 
 /** Return a localized source label for an extension candidate. */
 function extensionCandidateSourceLabel(source: SubagentExtensionCandidateSource): string {
+  if (source === EXTENSION_SOURCE_BUILTIN) return i18n.t("extensionCandidateBuiltin");
   if (source === EXTENSION_SOURCE_PROJECT) return i18n.t("extensionCandidateProject");
   if (source === EXTENSION_SOURCE_GLOBAL) return i18n.t("extensionCandidateGlobal");
   return i18n.t("extensionCandidateConfigured");
@@ -1507,7 +1528,7 @@ function extensionCandidateSourceLabel(source: SubagentExtensionCandidateSource)
 /** Format one candidate for the toggle-style slash-command chooser. */
 function formatExtensionCandidateOption(
   candidate: SubagentExtensionCandidate,
-  selected: ReadonlySet<string>,
+  selected: ReadonlyMap<string, string>,
 ): string {
   if (candidate.required) {
     return `● ${candidate.label} — ${i18n.t("extensionCandidateRequired")}`;
@@ -1515,8 +1536,9 @@ function formatExtensionCandidateOption(
   if (candidate.missing) {
     return `⚠ ${candidate.label} — ${i18n.t("extensionCandidateMissing")}`;
   }
-  const marker = selected.has(resolve(candidate.path)) ? "●" : "○";
-  return `${marker} ${candidate.label} — ${candidate.path} (${extensionCandidateSourceLabel(candidate.source)})`;
+  const marker = selected.has(candidate.path) ? "●" : "○";
+  const label = candidate.label === candidate.path ? candidate.label : `${candidate.label} — ${candidate.path}`;
+  return `${marker} ${extensionCandidateSourceLabel(candidate.source)} · ${label}`;
 }
 
 /** Edit explicit paths manually and return the entered values without persisting them. */
@@ -1554,7 +1576,7 @@ async function chooseSubagentExtensions(ctx: ExtensionContext): Promise<void> {
   }
 
   const configured = loadSubagentExtensionsConfig().extensions;
-  const configuredResolved = configured.map((extension) => resolveSubagentExtensionPath(extension));
+  let selected = selectedExtensions(configured);
   const requiredPath = resolve(join(SUBAGENTS_DIR, SUBAGENT_DONE_EXTENSION_FILE));
   const candidateMap = new Map<string, SubagentExtensionCandidate>();
   for (const candidate of [
@@ -1566,15 +1588,9 @@ async function chooseSubagentExtensions(ctx: ExtensionContext): Promise<void> {
     },
     ...discoverSubagentExtensionCandidates({ configured }),
   ]) {
-    const key = resolve(candidate.path);
-    if (!candidateMap.has(key)) candidateMap.set(key, candidate);
+    if (!candidateMap.has(candidate.path)) candidateMap.set(candidate.path, candidate);
   }
   const candidates = [...candidateMap.values()];
-  const selected = new Set(
-    configuredResolved
-      .filter((extensionPath) => existsSync(extensionPath))
-      .map((extensionPath) => resolve(extensionPath)),
-  );
 
   const candidateOptions = new Map<string, SubagentExtensionCandidate>();
   while (true) {
@@ -1591,23 +1607,22 @@ async function chooseSubagentExtensions(ctx: ExtensionContext): Promise<void> {
     const choice = await ctx.ui.select(i18n.t("extensionChooserTitle"), options);
     if (choice === undefined) return;
     if (choice === doneOption) {
-      saveSelectedSubagentExtensions(ctx, [...selected]);
+      saveSelectedSubagentExtensions(ctx, [...selected.values()]);
       return;
     }
     if (choice === manualOption) {
-      const manual = await editSubagentExtensionsManually(ctx, [...selected]);
+      const manual = await editSubagentExtensionsManually(ctx, [...selected.values()]);
       if (manual !== undefined) {
-        selected.clear();
-        for (const extension of manual) selected.add(resolveSubagentExtensionPath(extension));
+        // 手动输入的文件可能尚未安装；保留原文，启动时再检查是否存在。
+        selected = new Map(manual.map((entry) => [resolveSubagentExtensionPath(entry), entry]));
       }
       continue;
     }
 
     const candidate = candidateOptions.get(choice);
     if (!candidate || candidate.required || candidate.missing) continue;
-    const normalizedPath = resolve(candidate.path);
-    if (selected.has(normalizedPath)) selected.delete(normalizedPath);
-    else selected.add(normalizedPath);
+    if (selected.has(candidate.path)) selected.delete(candidate.path);
+    else selected.set(candidate.path, candidate.path);
   }
 }
 

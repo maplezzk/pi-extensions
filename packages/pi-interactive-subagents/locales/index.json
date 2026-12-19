@@ -76,16 +76,16 @@
     "en-US": "Configure extensions explicitly loaded by child subagents"
   },
   "extensionConfigTitle": {
-    "zh-CN": "配置子 agent 扩展（每行一个路径；命令参数用逗号分隔）",
-    "en-US": "Configure subagent extensions (one path per line; comma-separated in commands)"
+    "zh-CN": "配置子 agent 扩展（每行一个路径或 builtin:名称；命令参数用逗号分隔）",
+    "en-US": "Configure subagent extensions (one path or builtin:name per line; comma-separated in commands)"
   },
   "extensionSaved": {
     "zh-CN": "子 agent 扩展已设置为：{value}",
     "en-US": "Subagent extensions set to: {value}"
   },
   "extensionInvalid": {
-    "zh-CN": "扩展配置无效：{value}。编辑器中每行输入一个路径；命令参数请使用逗号分隔，或输入 clear 清空。",
-    "en-US": "Invalid extension configuration: {value}. Use one path per line in the editor, comma-separated paths in commands, or clear to remove them."
+    "zh-CN": "扩展配置无效：{value}。编辑器中每行输入一个路径或 builtin:名称；命令参数请使用逗号分隔，或输入 clear 清空。",
+    "en-US": "Invalid extension configuration: {value}. Use one path or builtin:name per line in the editor, comma-separated entries in commands, or clear to remove them."
   },
   "extensionInteractiveOnly": {
     "zh-CN": "请在支持 UI 的 Pi 会话中配置子 agent 扩展。",
@@ -100,8 +100,8 @@
     "en-US": "Clear the child-session extension list"
   },
   "extensionConfiguredDescription": {
-    "zh-CN": "当前配置的扩展路径",
-    "en-US": "Currently configured extension path"
+    "zh-CN": "当前配置的扩展",
+    "en-US": "Currently configured extension"
   },
   "extensionChooserTitle": {
     "zh-CN": "选择要加载到 subagent 的扩展",
@@ -112,8 +112,12 @@
     "en-US": "Done and save"
   },
   "extensionChooserManual": {
-    "zh-CN": "手动输入扩展路径",
-    "en-US": "Enter extension paths manually"
+    "zh-CN": "手动输入路径或内置扩展名",
+    "en-US": "Enter paths or built-in IDs manually"
+  },
+  "extensionCandidateBuiltin": {
+    "zh-CN": "内置扩展",
+    "en-US": "Built-in"
   },
   "extensionCandidateProject": {
     "zh-CN": "项目扩展",
