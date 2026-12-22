@@ -1,7 +1,4 @@
-import type {
-  SessionEntry,
-  SessionMessageEntry,
-} from "@earendil-works/pi-coding-agent";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 
 /** 作为 custom_message.customType 使用，同时也是折叠操作的持久化标识。 */
 export const SESSION_SQUASH_TYPE = "session-squash";
@@ -26,15 +23,10 @@ const HANDOFF_TIMELINE_HEAD_ITEMS = 8;
 export function didAgentStopNormally(
   messages: readonly { role?: string; stopReason?: string }[] | undefined,
 ): boolean {
-  if (!messages) return false;
-
-  for (let i = messages.length - 1; i >= 0; i--) {
+  for (let i = (messages?.length ?? 0) - 1; i >= 0; i--) {
     const message = messages[i];
-    if (message?.role === ASSISTANT_ROLE) {
-      return message.stopReason === NORMAL_STOP_REASON;
-    }
+    if (message?.role === ASSISTANT_ROLE) return message.stopReason === NORMAL_STOP_REASON;
   }
-
   return false;
 }
 
@@ -49,45 +41,22 @@ const PERCENT_THRESHOLD_MAX = 100;
 /** 比例换算为百分数时使用的基数。 */
 const PERCENTAGE_SCALE = 100;
 
-/** k 后缀换算为 token 数的比例（1k = 1000 token）。 */
-const TOKENS_PER_K = 1000;
-
-/**
- * 解析阈值配置：数组元素支持 number（绝对 token 值）、
- * "75%"（百分比字符串）、"150000"（数字字符串）、
- * 或 "150k"/"1.5k"（k 后缀，供斜杠命令与配置使用，k = 1000）。
- * 非法元素跳过；返回空数组表示配置无效，由调用方降级。
- */
+/** 整个元素必须匹配；按十进制移位，避免 1.001 * 1000 向下取整为 1000。 */
 export function parseSquashThresholds(input: unknown): SquashThreshold[] {
-  if (!Array.isArray(input)) return [];
   const result: SquashThreshold[] = [];
+  if (!Array.isArray(input)) return result;
   for (const item of input) {
-    if (typeof item === "number" && Number.isFinite(item) && item > 0) {
-      result.push({ kind: "tokens", value: Math.floor(item) });
-      continue;
-    }
-    if (typeof item === "string") {
-      const trimmed = item.trim().toLowerCase();
-      const percentMatch = trimmed.match(/^(\d+(?:\.\d+)?)%$/);
-      if (percentMatch) {
-        const value = Number.parseFloat(percentMatch[1]);
-        if (value > 0 && value <= PERCENT_THRESHOLD_MAX) {
-          result.push({ kind: "percent", value });
-        }
-        continue;
-      }
-      const kMatch = trimmed.match(/^(\d+(?:\.\d+)?)k$/);
-      if (kMatch) {
-        const value = Number.parseFloat(kMatch[1]) * TOKENS_PER_K;
-        if (Number.isFinite(value) && value > 0) {
-          result.push({ kind: "tokens", value: Math.floor(value) });
-        }
-        continue;
-      }
-      const numeric = Number.parseFloat(trimmed);
-      if (Number.isFinite(numeric) && numeric > 0) {
-        result.push({ kind: "tokens", value: Math.floor(numeric) });
-      }
+    if (typeof item !== "string" && typeof item !== "number") continue;
+    const match = /^([+]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(%|k)?$/i.exec(String(item).trim());
+    if (!match) continue;
+    const [, decimal, unit] = match;
+    if (unit === "%") {
+      const value = Number(decimal);
+      if (value > 0 && value <= PERCENT_THRESHOLD_MAX) result.push({ kind: "percent", value });
+    } else {
+      const [base, exponent = "0"] = decimal.toLowerCase().split("e");
+      const value = Math.floor(Number(base + "e" + (Number(exponent) + (unit ? 3 : 0))));
+      if (Number.isSafeInteger(value) && value > 0) result.push({ kind: "tokens", value });
     }
   }
   return result;
@@ -133,8 +102,10 @@ export function formatContextPercentage(
 
 /** 阈值序列化为可读字符串（k 单位或百分比），与 parseSquashThresholds 可回环。 */
 export function formatThreshold(threshold: SquashThreshold): string {
-  if (threshold.kind === "percent") return `${threshold.value}%`;
-  return formatTokens(threshold.value);
+  const { value } = threshold;
+  if (threshold.kind === "percent") return value + "%";
+  // 展示用的 formatTokens 会四舍五入，配置不能丢精度。
+  return value >= 1000 && value % 100 === 0 ? value / 1000 + "k" : String(value);
 }
 
 /** 文件操作集合：read=只读、written=写入、edited=编辑。 */
@@ -327,43 +298,23 @@ export function listUserInputs(
   branch: SessionEntry[],
   imagePlaceholder: string,
 ): UserInputIndex[] {
-  const userEntries = branch.filter(
-    (entry): entry is SessionMessageEntry =>
-      entry.type === "message" && entry.message.role === "user",
-  );
-
-  return userEntries.map((entry, index) => {
-    const branchIndex = branch.indexOf(entry);
-    const hasLaterMessage = branch
-      .slice(branchIndex + 1)
-      .some(
-        (candidate) =>
-          candidate.type === "message" || candidate.type === "custom_message",
-      );
-
-    return {
-      index,
-      entryId: entry.id,
-      content: messageContentToText(
-        "content" in entry.message ? entry.message.content : "",
-        imagePlaceholder,
-      ),
-      complete: hasLaterMessage,
-    };
-  });
+  const inputs: UserInputIndex[] = [];
+  for (const entry of branch) {
+    if (entry.type !== "message" && entry.type !== "custom_message") continue;
+    // 只有最后一条用户输入可能未完成；当前消息先完成它，再登记自身。
+    if (inputs.length) inputs[inputs.length - 1].complete = true;
+    if (entry.type === "message" && entry.message.role === "user") {
+      inputs.push({
+        index: inputs.length, entryId: entry.id, complete: false,
+        content: messageContentToText(entry.message.content, imagePlaceholder),
+      });
+    }
+  }
+  return inputs;
 }
 
-/**
- * 列出 session_log 应展示的 active-branch 用户消息。
- * 已作为压缩起点的 user turn 仍是稳定分支锚点，必须允许重复选择，
- * 才能把上次快照之后、下一条 user turn 之前的自动续接内容重新折叠。
- */
-export function listSquashCandidates(
-  branch: SessionEntry[],
-  imagePlaceholder: string,
-): UserInputIndex[] {
-  return listUserInputs(branch, imagePlaceholder);
-}
+// 已压缩的锚点仍可复用；展示与校验始终使用同一份索引。
+export const listSquashCandidates = listUserInputs;
 
 /**
  * continuation 指令段的开头标记（中英各一份）。
@@ -406,21 +357,14 @@ export function readTailCompactionData(value: unknown): TailCompactionData | und
   return isTailCompactionData(value) ? value : undefined;
 }
 
-/** 从 active branch 中读取已经应用的尾部折叠消息。 */
-export function getTailCompactions(branch: SessionEntry[]): Array<{
-  entry: SessionEntry;
-  data: TailCompactionData;
-}> {
-  return branch.flatMap((entry) => {
-    if (
-      entry.type === "custom_message" &&
-      entry.customType === SESSION_SQUASH_TYPE &&
-      isTailCompactionData(entry.details)
-    ) {
-      return [{ entry, data: entry.details }];
-    }
-    return [];
-  });
+/** 请求热路径只需知道是否存在压缩记录，首个匹配即可停止。 */
+export function isTailCompaction(entry: SessionEntry): entry is Extract<SessionEntry, { type: "custom_message" }> & { details: TailCompactionData } {
+  return entry.type === "custom_message" && entry.customType === SESSION_SQUASH_TYPE
+    && isTailCompactionData(entry.details);
+}
+
+export function getTailCompactions(branch: SessionEntry[]): Array<{ entry: SessionEntry; data: TailCompactionData }> {
+  return branch.filter(isTailCompaction).map(entry => ({ entry, data: entry.details }));
 }
 
 /** validateTailStart 失败原因编码常量；文案由调用方经 i18n 渲染。 */

@@ -8,9 +8,21 @@
 
 调用 `subagent()` 后**立即返回**，子 agent 在自己的终端分屏中运行。输入框上方的实时 widget 展示所有运行中的 agent 及其状态（`starting`、`active`、`waiting`、`stalled`、`running`）。子 agent 完成后，结果以异步通知形式**回流**到主会话，触发新一轮处理。完成提醒仅在模型正常停止后注入；用户手动终止或提供方异常不会触发。
 
-spawn 与 resume 会传入已解析的实际模式 `PI_SUBAGENT_INTERACTIVE=1|0`；子扩展必须使用该显式值，不能从 `PI_SUBAGENT_AUTO_EXIT` 猜测。收到 `pi-session-tools:squash-completed` 的成功 `next-user` 压缩事件时，只有自主子 agent（`0`）最多补偿一次延迟完成提醒。禁用提醒、人工接管、中断、新活动、过期 session/leaf 事件和已上报完成都会抑制提醒；`auto` 压缩和交互子 agent 不会收到此补偿。
+spawn 与 resume 会传入已解析的实际模式 `PI_SUBAGENT_INTERACTIVE=1|0`；子扩展必须使用该显式值，不能从 `PI_SUBAGENT_AUTO_EXIT` 猜测。未传 `agent`、也没有对应 agent 定义时，普通 `subagent({ name, task })` 调用默认按自主模式运行；交互模式需要显式 `interactive` 参数或用户驱动的 agent 角色。收到 `pi-session-tools:squash-completed` 的成功 `next-user` 压缩事件时，只有自主子 agent（`0`）最多补偿一次延迟完成提醒。禁用提醒、人工接管、中断、新活动、过期 session/leaf 事件和已上报完成都会抑制提醒；`auto` 压缩和交互子 agent 不会收到此补偿。
 
 由编排器启动的 agent 不出现在这个 widget 里：通过 `__pi_subagents` 桥并带上 `hiddenFromWidget: true` 启动的子 agent（目前是 `pi-dynamic-workflows` 的每个 `agent()`）会被排除，因为这些 agent 已由 Workflow 面板展示。隐藏只影响展示，子 agent 仍在运行集合中，监听、状态判定、中断和结果回流都照常工作。如果本次运行只有 workflow 子 agent，就完全不显示 Subagents widget。
+
+### 父端等待催办
+
+`waiting` 不会被判成 `stalled`（快照健康，只是模型停了、在等输入），所以“压缩后停在那里”无法靠 stalled/recovered 发现。父端对每个仍在 `waiting` 的 Pi 子 agent 单独计时，并按里程碑升级：30 秒写一次 `${sessionFile}.nudge` 催子 agent 上报结果或阻塞原因，60 秒再催一次（后写的替换前一个），90 秒向父会话排队一条 `subagent_waiting_blocked` 跟随消息（不打断正在进行的轮次）并把 widget 标成 `blocked`。子端只在自主模式、空闲、无排队消息、未上报完成、未被接管时，以 2 秒间隔轮询并消费该文件（`PI_SUBAGENT_NUDGE_INBOX_INTERVAL_MS` 可调），注入一条 `followUp` 用户消息后删除文件。活动 `sequence`/`phase` 变化或新的 `waitingSince` 会清零重新计时并清掉 `blocked` 标签；已完成、交互式、Claude 子进程和无 session 文件的子 agent 不参与。
+
+**显示和保护解耦。** 该监督是保护而不是展示：`status.enabled` 为 `false` 只关掉 widget 右侧状态标签和 `subagent_status` 的 stalled/recovered 播报，等待催办对自主子 agent 照常运行，关掉状态面板不会连带关掉 90 秒唤醒。
+
+**真人在 pane 里输入就由人接管。** 子端收到真实人工输入（`interactive`/`rpc`，扩展注入的压缩提示和父端催促不算）时，在活动快照里写入 `hasUserTakeover`；父端看到后立即退出该子 agent 的等待计时：不再写催促、不发 `subagent_waiting_blocked`、清掉尚未消费的 `.nudge` 文件，也不再显示 `blocked` 标签。扩展输入绝不能被当成人工接管。
+
+**压缩补偿提醒保留结论。** 成功的 `next-user` 压缩提醒会带上最后一次正常 stop 的 assistant 文本，让压缩后的子 agent 确认结果而不是重跑任务：12,000 字以内全文内联（事故现场的回答是 8851 字，截断到前 2000 字等于丢掉大半结论）；超过就缩为约 2000 字节选，完整原文写到子会话旁的 `${sessionFile}.last-normal-text.md`，供子 agent 用 `read` 工具按需读取。该文件每次写入覆盖、在 `session_start`/`session_shutdown` 时删除；提醒本身从不写 `.exit`、也不会替子 agent 上报完成。
+
+这条排除留了一个已知缺口：交互式子 agent（`planner`、`interactive: true`，或 `auto-exit` 不为 `true` 的角色）既收不到压缩补偿提醒，也不在等待催办范围内，压缩后安静停住时只能靠用户自己去看它的 pane。端到端受保护的只有裸 spawn 和自主角色。
 
 ```typescript
 subagent({ name: "Scout: Auth", agent: "scout", task: "分析 auth 模块" });
@@ -66,9 +78,11 @@ zellij --session pi   # 然后运行 pi
 }
 ```
 
-`herdrMode` 支持 `split`（默认，兼容原有分屏布局）和 `tab`（每个 subagent 独立后台 Tab）。`allowSubagentSpawning` 是全局开关，控制子 agent 是否可以创建或管理其他 subagent，默认值为 `false`；设置为 `true` 后，子 agent 才会获得这些生命周期工具。`subagentExtensions` 是可选扩展路径列表；子 agent 不再自动发现项目级和全局扩展，只加载列表中的扩展，`subagent-done.ts` 始终加载。路径可以是绝对路径、`~/` 路径，或相对于 `PI_CODING_AGENT_DIR` 的路径。`/config:subagent herdr split|tab` 会更新 Herdr 字段。
+`herdrMode` 支持 `split`（默认，兼容原有分屏布局）和 `tab`（每个 subagent 独立后台 Tab）。`allowSubagentSpawning` 是全局开关，控制子 agent 是否可以创建或管理其他 subagent，默认值为 `false`；设置为 `true` 后，子 agent 才会获得这些生命周期工具。`subagentExtensions` 是可选的内置扩展标识和文件路径列表；子 agent 不再自动发现项目级和全局扩展，只加载列表中的扩展，`subagent-done.ts` 始终加载。路径可以是绝对路径、`~/` 路径，或相对于 `PI_CODING_AGENT_DIR` 的路径。`/config:subagent herdr split|tab` 会更新 Herdr 字段。
 
-现在也可以直接在输入框使用斜杠命令配置扩展：`/config:subagent extensions` 会自动发现项目级和全局 Pi 扩展，并打开可切换的候选列表。内置的 `subagent-done.ts` 会显示为必选项，始终加载且不能取消。已卸载的插件会显示为缺失并被跳过；保存候选列表时会清理这些残留路径。也可以选择“手动输入扩展路径”配置自定义入口。直接配置仍然支持 `/config:subagent extensions path-a.ts,path-b.ts`，清空可使用 `/config:subagent extensions clear`。另提供 `/config:subagent-extensions`（别名 `/subagent-extensions`），用法相同。修改会在下一个子会话启动时生效。
+现在也可以直接在输入框使用斜杠命令配置扩展：`/config:subagent extensions` 会先列出 Pi 内置扩展，再列出项目级和全局扩展，可逐项切换。内置的 `subagent-done.ts` 会显示为必选项，始终加载且不能取消。已卸载的插件会显示为缺失并被跳过；保存候选列表时会清理这些残留路径。也可以选择“手动输入路径或内置扩展名”，每行填写一项。直接配置仍然支持 `/config:subagent extensions path-a.ts,path-b.ts`，清空可使用 `/config:subagent extensions clear`。另提供 `/config:subagent-extensions`（别名 `/subagent-extensions`），用法相同。修改会在下一个子会话启动时生效。
+
+要让子会话加载 codemode，同时保留扩展隔离，勾选 `builtin:codemode` 并保存即可。列表还提供 `builtin:tool-search`、`builtin:mcp` 和 `builtin:llama.cpp`，默认都不勾选。内置标识可与文件路径混用，例如 `"subagentExtensions": ["builtin:codemode", "~/extensions/example.ts"]`。带参数的命令会**替换整个列表**。新建和恢复的 Pi 子会话（包括使用 subagent 后端的 Workflow）都会通过 `--extension` 将标识原样传给 Pi，请使用支持相应标识的 Pi 版本。加载扩展不会覆盖工具选择：还需在子会话的 `defaultTools` 中启用 codemode（例如 `["+codemode"]`），有显式工具白名单时则需把 `codemode` 加入白名单。
 
 ## 致谢
 

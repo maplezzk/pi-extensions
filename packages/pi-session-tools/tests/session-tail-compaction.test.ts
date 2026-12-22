@@ -134,6 +134,7 @@ test("强制模式限制工具，并按 continuation 控制压缩后接续", asy
     on(eventName: string, handler: EventHandler) {
       handlers.set(eventName, handler);
     },
+    appendEntry() {},
     /** 返回当前活动工具快照。 */
     getActiveTools() {
       return [...activeTools];

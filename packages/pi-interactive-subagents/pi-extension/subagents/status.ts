@@ -34,6 +34,8 @@ export type StatusObservation =
       waitingSince?: number;
       latestEvent?: string;
       activityLabel?: string;
+      /** 子端活动快照报告“真实人工已接管”，父端据此停止等待催办。 */
+      hasUserTakeover?: boolean;
     }
   | {
       snapshot: "missing" | "invalid" | "wrong-id";
@@ -52,6 +54,10 @@ export interface SubagentStatusState {
   activeSinceMs: number | null;
   activeScope: string | null;
   waitingSinceMs: number | null;
+  /** 父端已就本次等待期向父会话报告过阻塞；新活动到来时清空。 */
+  blockedSinceMs: number | null;
+  /** 真实人工已接管这个子会话（来自子端活动文件）；接管后不再催办、不再报阻塞。 */
+  hasUserTakeover: boolean;
   phase: StatusActivityPhase | null;
   latestEvent: string | null;
   activityLabel: string | null;
@@ -215,6 +221,8 @@ export function createStatusState(params: {
     activeSinceMs: null,
     activeScope: null,
     waitingSinceMs: null,
+    blockedSinceMs: null,
+    hasUserTakeover: false,
     phase: null,
     latestEvent: null,
     activityLabel: null,
@@ -266,6 +274,9 @@ export function observeStatus(
   const waitingSinceMs = phase === "waiting"
     ? observation.waitingSince ?? state.waitingSinceMs ?? updatedAt
     : null;
+  // 同一份快照重复观测不算新活动，否则每个 1 秒 tick 都会把 blocked 标签抹掉。
+  const isNewObservation = state.lastActivityAtMs !== updatedAt
+    || state.lastActivitySequence !== sequence;
 
   return {
     ...state,
@@ -276,6 +287,10 @@ export function observeStatus(
     activeSinceMs,
     activeScope: activeNow ? observation.activeScope ?? null : null,
     waitingSinceMs,
+    blockedSinceMs: isNewObservation ? null : state.blockedSinceMs,
+    // 人工接管一旦出现就对该 session 保持粘性：新的 activity 快照仍带该标记，
+    // 只有新 session（新 createStatusState）才会重置。
+    hasUserTakeover: state.hasUserTakeover || observation.hasUserTakeover === true,
     phase,
     latestEvent: observation.latestEvent ?? null,
     activityLabel: observation.activityLabel ?? null,
@@ -300,6 +315,7 @@ export function forceStatusAfterInterrupt(state: SubagentStatusState, now: numbe
     activeSinceMs: null,
     activeScope: null,
     waitingSinceMs: now,
+    blockedSinceMs: null,
     phase: "waiting",
     latestEvent: "interrupt_requested",
     activityLabel: "interrupted",
@@ -308,6 +324,22 @@ export function forceStatusAfterInterrupt(state: SubagentStatusState, now: numbe
     snapshotError: null,
     currentKind: "waiting",
   };
+}
+
+/**
+ * 标记当前等待期已向父会话报告阻塞。
+ *
+ * 不新增 `SubagentStatusKind`：`blocked` 只是 waiting 期间的标签，不改变 stalled/recovered
+ * 的既有语义，也不会因为多一个状态而弄乱 watchdog 的升级判断。
+ */
+export function markWaitingBlocked(state: SubagentStatusState, now: number): SubagentStatusState {
+  if (state.source === "claude") return state;
+  // 人工接管的子会话不是“阻塞”：父端不应该往正在被人使用的 pane 里插队。
+  if (state.hasUserTakeover) return state;
+  if (state.phase !== "waiting" || state.waitingSinceMs == null) return state;
+  if (state.blockedSinceMs != null) return state;
+
+  return { ...state, blockedSinceMs: now };
 }
 
 function classifyProblemState(state: SubagentStatusState, now: number): Pick<StatusSnapshot, "kind" | "statusLabel"> {
@@ -367,6 +399,9 @@ export function classifyStatus(state: SubagentStatusState, now: number): StatusS
       kind = "active";
     } else if (state.phase === "waiting") {
       kind = "waiting";
+      // 连续等待已超过阻塞阈值：仍然不是 stalled（快照健康，模型只是没有输出），
+      // 但必须在 widget 上区别于普通 waiting。人工接管后不显示 blocked 标签。
+      statusLabel = state.blockedSinceMs == null || state.hasUserTakeover ? null : "blocked";
     } else if (state.phase === "done") {
       kind = "waiting";
       statusLabel = "done";

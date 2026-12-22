@@ -1,10 +1,12 @@
 # pi-models-discovery
 
-Generic model discovery extension: reads providers marked with `"discoverModels": true` in `~/.pi/agent/models.json`, requests `GET {baseUrl}/models` (or a configured `modelsUrl`), and registers the discovered models automatically — no handwritten `models` array required. After the first successful discovery the model list is persisted to a local cache, so subsequent startups read the cache and **perform no network requests**.
+Generic model discovery extension: reads providers marked with `"discoverModels": true` in `~/.pi/agent/models.json`, requests `GET {baseUrl}/models` (or a configured `modelsUrl`), and registers the discovered models automatically — no handwritten `models` array required. Discovered catalogs are persisted through Pi's native model store (`~/.pi/agent/models-store.json`), so offline startups (`allowNetwork: false`, `pi --list-models`, `pi -p`, `PI_OFFLINE=1`) restore models directly from the store with **zero network requests**.
 
 Suitable for local/self-hosted LLM proxies (one gateway exposing many models), Ollama, vLLM, and other OpenAI-compatible services.
 
 ## Install
+
+Requires Pi `>=0.84.0` (uses Pi's native `context.stored` / `context.publish` model store API).
 
 ```bash
 pi install npm:pi-models-discovery
@@ -40,7 +42,7 @@ Add `"discoverModels": true` to a provider in `~/.pi/agent/models.json`:
 }
 ```
 
-`baseUrl` and `api` are required; `apiKey` is optional (omit for unauthenticated services). Multiple providers sharing the same model-list URL, `apiKey`, `headers`, and `compat` reuse a single discovery request.
+`baseUrl` and `api` are required; `apiKey` is optional when credentials are stored via `/login` (`auth.json`) or `--api-key`. Per Pi's `models.md`, local keyless servers (such as Ollama/vLLM) should configure a placeholder `apiKey` (e.g. `"ollama"`) or `/login` so Pi includes them in automatic online refresh and `/model`.
 
 If the model catalog uses a different endpoint, set the optional `modelsUrl` in models.json to its **complete URL** (including the path and any query parameters):
 
@@ -88,7 +90,7 @@ This is a general Pi API override: it works with any provider default and any AP
 
 Keys match exact model IDs, including case; there are no wildcards or brand-based rules. Unmatched models use the provider's `api`. Mapping a missing ID does not create a model. For example, `/model` still has one `my-proxy/model-a` entry and sends `model: "model-a"`, using Responses. `modelApis` must be an object with nonempty model IDs and nonempty API strings; API identifiers may include custom APIs registered by other extensions. Invalid mappings skip discovery registration with a warning rather than silently selecting another protocol.
 
-First discovery, cached startup, offline initialization, `/model` online refresh, and the explicit refresh command all apply the same mapping. The persistent cache and shared discovery-request cache store the catalog without these overrides. Changing or removing `modelApis` reuses the catalog and applies the current configuration, so old protocol choices do not survive in cached models. `modelApis` does not invalidate the catalog fingerprint or prevent providers from sharing one catalog request.
+First discovery, stored offline startup, `/model` online refresh, and the explicit refresh command all apply the same mapping. Pi's persisted model store keeps the base catalog without these overrides. Changing or removing `modelApis` reuses the stored catalog and applies the current configuration, so old protocol choices do not survive in cached models. `modelApis` does not invalidate the catalog fingerprint.
 
 Edit **Per-model APIs** in `/config:model-discovery` as a JSON object; empty input or `{}` clears it. Panel changes are saved and applied immediately, without a network request when a catalog is already cached. Hand edits require `/reload`. Handwritten `models` remain the existing fallback when discovery fails; give those static entries their own `api` if needed. The extension does not convert session history or retry through another protocol; start a new conversation after changing a model's API.
 
@@ -98,17 +100,17 @@ Edit **Per-model APIs** in `/config:model-discovery` as a JSON object; empty inp
 /config:model-discovery-refresh
 ```
 
-Forces a rediscovery of every discovery provider and updates the local cache, notifying the result for each provider.
+Forces a rediscovery of every discovery provider and updates Pi's model store (`models-store.json`), notifying the result for each provider.
 
 ## Behavior
 
-- **Startup (cache-first)**: when the cache hits, models are registered directly from the persisted list with zero network requests. The cache lives at `~/.pi/agent/extensions/pi-models-discovery/cache.json`. The cache is invalidated automatically when the provider configuration fingerprint (baseUrl+api+apiKey+headers+compat+modelsUrl) changes, triggering a fresh network discovery.
-- **Online refresh**: `/config:model-discovery-refresh`, or the `refreshModels` hook triggered when opening `/model`, rediscovers online and updates the cache.
-- **Offline / fetch failure**: handwritten `models` in models.json (if any) are kept as a fallback, and an explicit warning is surfaced via in-session notify — never a silent degradation. One provider failing does not affect the others.
-- **apiKey resolution** (discovery request only): supports literals and `$ENV_VAR` / `${ENV_VAR}` interpolation; `!command` values skip discovery with an explicit warning (chat requests are still resolved by pi itself and are unaffected).
+- **Startup & offline restore**: extension load registers providers without making network requests. During Pi's offline refresh (`allowNetwork: false`, used by initial startup, `pi --list-models`, `pi -p`, and `PI_OFFLINE=1`), models are restored from Pi's native model store (`~/.pi/agent/models-store.json` via `context.stored`) with zero network requests. Legacy `extensions/pi-models-discovery/cache.json` files are no longer read or written; the first online refresh populates `models-store.json`. A SHA-256 fingerprint of the provider's discovery configuration (`baseUrl`, `api`, `modelsUrl`, resolved `headers`, `compat`, and active API key / credential env — excluding rotating OAuth access/refresh tokens) is stored in an extension-owned `discoveryFingerprint` field (leaving Pi's HTTP `etag` / `lastModified` fields untouched) so no raw `apiKey`, OAuth token, or header secret is written to disk, credential changes invalidate stale catalogs, and routine OAuth token refreshes do not invalidate the offline cache. Note: refreshing under a temporary runtime API key (`setRuntimeApiKey`) persists under that runtime key's fingerprint (preventing cross-account leakage after `removeRuntimeApiKey`, while the static credential repopulates its offline cache on the next online refresh), and removing a provider via `/config:model-discovery` deletes it from `models.json` and unregisters it without clearing orphaned `models-store.json` entries (which stay guarded by `discoveryFingerprint`). Foreign store entries written by Pi's built-in remote catalogs (without `discoveryFingerprint`) are never overwritten or deleted.
+- **Online refresh & cancellation**: Pi's online refresh (`allowNetwork: true`, e.g. background catalog refresh in interactive/RPC mode or opening `/model`), `/config:model-discovery-refresh`, and `/config:model-discovery` Add/Rediscover all route through Pi's native `modelRegistry.refresh()` / `refreshModels` pipeline, re-read `models.json` before issuing requests so new credentials are never sent to stale endpoints, and persist via `context.publish({ persist })`. All refresh requests honor `context.signal` combined with the request timeout, and URL userinfo / sensitive query parameters / echoed header secrets / failed shell command arguments are redacted in error notices. Note: per Pi's `models.md`, Pi skips online refresh and `/model` availability for providers with no configured auth (including `auth.json` OAuth entries without a registered OAuth handler); local keyless services should set a placeholder `apiKey` (e.g. `"ollama"`) or use `/login`.
+- **Offline / fetch failure**: previously stored models (when the fingerprint still matches) or handwritten `models` in `models.json` (if any) are kept as a fallback, and explicit warnings are surfaced via in-session notify during command-driven refreshes — never a silent degradation. One provider failing does not affect the others.
+- **Credential resolution** (discovery requests): delegates directly to Pi Core's `context.credential` passed into `refreshModels` (which resolves runtime keys, `auth.json` `api_key`/registered `oauth` including OAuth token refresh, and `models.json` `apiKey` including `$ENV_VAR` and `!command`). Custom `headers` in discovery requests support literals and `$ENV_VAR` / `${ENV_VAR}` interpolation (headers using `!command` are not sent by discovery requests, though Pi Core still evaluates configured headers during auth resolution). Direct `refreshModels` calls without `context.credential` fall back to `models.json`'s `apiKey` (skipping `!command`).
 - When metadata is absent, discovered models default to `reasoning: true`, `input: ["text", "image"]`, zero cost, `contextWindow` 1M, `maxTokens` 64K, and `compat.supportsDeveloperRole: false`. Advertised metadata replaces these defaults as described below. Provider-level `compat` is merged into every discovered model.
 - Discovered models default `thinkingLevelMap.xhigh` / `max` to `null`; extra tiers are no longer assumed to work on every backend. Standard tiers keep Pi's default mapping. Opt in with provider-level `compat.thinkingLevelMap` when the service supports extra tiers, or set any unsupported tier to `null`.
-- For non-reasoning models, set provider-level `compat.reasoning: false` so `/thinking` offers only `off`. `reasoning` and `thinkingLevelMap` are extracted to the model's top level; other `compat` fields (such as `supportsReasoningEffort` and `thinkingFormat`) are forwarded normally. Mixed-model gateways can use `modelOverrides` by model.id. Existing caches apply the current thinking configuration at startup without a network refresh.
+- For non-reasoning models, set provider-level `compat.reasoning: false` so `/thinking` offers only `off`. `reasoning` and `thinkingLevelMap` are extracted to the model's top level; other `compat` fields (such as `supportsReasoningEffort` and `thinkingFormat`) are forwarded normally. Mixed-model gateways can use `modelOverrides` by model.id. Changing `compat` invalidates the stored discovery fingerprint (triggering rediscovery on the next online refresh), while matching stored entries re-apply thinking normalization offline at startup.
 
 Example for a local non-reasoning service. To enable verified extra tiers instead, use `"thinkingLevelMap": { "xhigh": "xhigh", "max": "max" }` and remove `"reasoning": false`.
 
@@ -118,6 +120,7 @@ Example for a local non-reasoning service. To enable verified extra tiers instea
     "local": {
       "baseUrl": "http://127.0.0.1:8000/v1",
       "api": "openai-completions",
+      "apiKey": "local",
       "discoverModels": true,
       "compat": {
         "reasoning": false,

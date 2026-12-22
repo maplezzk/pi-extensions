@@ -16,7 +16,7 @@
     "SKILL.md"
   ],
   "scripts": {
-    "test": "tsx --test tests/catalog.test.ts tests/config-panel.test.ts tests/config-panel-wiring.test.ts",
+    "test": "tsx --test tests/catalog.test.ts tests/store-and-signal.test.ts tests/auth-resolution.test.ts tests/fixtures-integration.test.ts tests/edge-cases.test.ts tests/config-panel.test.ts tests/config-panel-wiring.test.ts",
     "typecheck": "tsc --noEmit --pretty false",
     "build": "npm run typecheck",
     "check": "npm run typecheck && npm test && npm pack --dry-run --json > /dev/null"
@@ -53,8 +53,8 @@
     "coding-agent"
   ],
   "peerDependencies": {
-    "@earendil-works/pi-ai": ">=0.80.0",
-    "@earendil-works/pi-coding-agent": ">=0.80.0",
+    "@earendil-works/pi-ai": ">=0.84.0",
+    "@earendil-works/pi-coding-agent": ">=0.84.0",
     "@earendil-works/pi-tui": ">=0.80.0"
   },
   "dependencies": {

@@ -1,10 +1,12 @@
 # pi-models-discovery
 
-通用模型发现插件：读取 `~/.pi/agent/models.json` 中带 `"discoverModels": true` 的 provider，请求 `GET {baseUrl}/models`（或配置的 `modelsUrl`）自动发现模型并注册，无需手写 `models` 数组。首次发现成功后模型列表持久化到本地缓存，之后每次启动直接读缓存，**不再请求网络**。
+通用模型发现插件：读取 `~/.pi/agent/models.json` 中带 `"discoverModels": true` 的 provider，请求 `GET {baseUrl}/models`（或配置的 `modelsUrl`）自动发现模型并注册，无需手写 `models` 数组。发现后的模型目录通过 Pi 原生模型存储（`~/.pi/agent/models-store.json`）持久化，离线启动（`allowNetwork: false`、`pi --list-models`、`pi -p`、`PI_OFFLINE=1`）直接从存储恢复，**零网络请求**。
 
 适合本地/自建 LLM 代理（一个网关暴露多个模型）、Ollama、vLLM 等 OpenAI 兼容服务。
 
 ## 安装
+
+需要 Pi `>=0.84.0`（依赖 Pi 原生的 `context.stored` / `context.publish` 模型存储接口）。
 
 ```bash
 pi install npm:pi-models-discovery
@@ -40,7 +42,7 @@ pi install npm:pi-models-discovery
 }
 ```
 
-`baseUrl` 和 `api` 必填；`apiKey` 可选（无鉴权服务可省略）。模型列表 URL、`apiKey`、`headers` 和 `compat` 相同的多个 provider 共享一次发现请求。
+`baseUrl` 和 `api` 必填；若已通过 `/login`（`auth.json`）或 `--api-key` 配置鉴权，`apiKey` 可省略。按 Pi 的 `models.md` 约定，无鉴权本地服务（如 Ollama/vLLM）可配置占位 `apiKey`（如 `"ollama"`）或通过 `/login` 接入 Pi 原生刷新与 `/model` 列表。
 
 如果模型列表使用不同的端点，可在 models.json 中设置可选的 `modelsUrl`，值为模型列表的**完整 URL**（包含路径和所需查询参数）：
 
@@ -88,7 +90,7 @@ pi install npm:pi-models-discovery
 
 键按模型 ID 精确匹配、区分大小写，不支持通配符，也不按模型品牌猜测能力。未匹配的模型沿用 provider 的 `api`；映射不存在的 ID 不会创建模型。例如 `/model` 中仍只有一个 `my-proxy/model-a`，请求的 `model` 仍为 `model-a`，协议为 Responses。`modelApis` 必须是非空模型 ID 到非空 API 字符串的对象；API 标识也可使用其他扩展注册的自定义协议。无效映射会明确警告并跳过发现注册，不静默改用另一协议。
 
-首次发现、缓存启动、离线初始化、打开 `/model` 的在线刷新和显式刷新命令都应用同一映射。持久化缓存与共享发现请求缓存只保存没有协议覆盖的模型目录。修改或移除 `modelApis` 时复用目录、重新应用当前配置，旧协议不会残留在缓存模型中。`modelApis` 不改变目录指纹，也不妨碍多个 provider 共用一次目录请求。
+首次发现、离线存储恢复、打开 `/model` 的在线刷新和显式刷新命令都应用同一映射。Pi 持久化模型存储只保存不含协议覆盖的基础目录。修改或移除 `modelApis` 时复用已存储目录、重新应用当前配置，旧协议不会残留在缓存模型中。`modelApis` 不改变目录指纹。
 
 在 `/config:model-discovery` 的「逐模型协议」行编辑 JSON 对象；留空或 `{}` 清除映射。面板修改即时保存并生效，目录已有缓存时无需联网；直接编辑文件后用 `/reload`。发现失败时仍沿用现有手写 `models` 回退规则，这些静态条目如有需要，应自行填写 `api`。扩展不迁移会话历史、不跨协议重试；改变模型协议后请开启新对话。
 
@@ -98,17 +100,17 @@ pi install npm:pi-models-discovery
 /config:model-discovery-refresh
 ```
 
-强制重新拉取所有发现 provider 的模型列表并更新本地缓存，逐个 notify 结果。
+强制重新拉取所有发现 provider 的模型列表并更新 Pi 模型存储（`models-store.json`），逐个 notify 结果。
 
 ## 行为
 
-- **启动（缓存优先）**：缓存命中时直接用持久化的模型列表注册，零网络请求；缓存文件位于 `~/.pi/agent/extensions/pi-models-discovery/cache.json`。provider 配置指纹（baseUrl+api+apiKey+headers+compat+modelsUrl）变化时缓存自动失效，重新走网络发现。
-- **在线刷新**：`/config:model-discovery-refresh` 或 `/model` 打开时触发的 `refreshModels` 在线重新发现，并同步更新缓存。
-- **离线 / 拉取失败**：保留 models.json 里手写的 `models`（如有，作为回退），并通过会话内 notify 显式警告，不静默降级；单个 provider 失败不影响其他 provider。
-- **apiKey 解析**（仅发现请求）：支持字面量与 `$ENV_VAR` / `${ENV_VAR}` 插值；`!command` 形式跳过发现并显式警告（聊天请求仍由 pi 自身解析执行，不受影响）。
+- **启动与离线恢复**：扩展加载期仅注册 provider，不发起网络请求。在 Pi 的离线刷新阶段（`allowNetwork: false`，涵盖初始启动、`pi --list-models`、`pi -p` 与 `PI_OFFLINE=1`），模型直接从 Pi 原生存储（`~/.pi/agent/models-store.json`，通过 `context.stored`）恢复，零网络请求。旧版 `extensions/pi-models-discovery/cache.json` 不再读写，首次在线刷新会自动填充 `models-store.json`。provider 的发现配置指纹（`baseUrl`、`api`、`modelsUrl`、解析后的 `headers`、`compat` 以及当前 API key / 凭据环境，不包含易变的 OAuth access/refresh token）经 SHA-256 摘要后写入扩展专用的 `discoveryFingerprint` 字段（不占用 Pi 远端目录使用的 `etag` / `lastModified`），既不把明文 `apiKey`、OAuth token 或 header 密钥落盘，也能在切换密钥或凭据环境时使旧缓存失效，同时不会在 OAuth token 例行刷新后误失效离线缓存。注意：在运行期临时 API key（`setRuntimeApiKey`）下刷新会按该临时 key 的指纹落盘（撤销后不会把临时账号的模型暴露给静态账号，静态账号会在下次在线刷新时重新填充离线缓存）；通过 `/config:model-discovery` 删除 provider 会从 `models.json` 移除并注销运行时注册，但不会主动清理 `models-store.json` 中的孤立条目（仍受 `discoveryFingerprint` 保护）。非本扩展写入的内置远端目录条目（无 `discoveryFingerprint`）不会被覆盖或删除。
+- **在线刷新与取消信号**：Pi 的在线刷新（`allowNetwork: true`，如交互/RPC 模式的后台刷新、打开 `/model`）、`/config:model-discovery-refresh` 以及 `/config:model-discovery` 的添加/重新发现全部统一走 Pi 原生 `modelRegistry.refresh()` / `refreshModels` 链路，发请求前重读 `models.json` 防止新凭据发往旧端点，并通过 `context.publish({ persist })` 持久化。所有发现请求都会组合超时与 `context.signal` 取消信号，错误提示中的 URL 用户信息、敏感查询参数、回显的请求头密钥及失败的 shell 命令参数都会自动脱敏。注意：按 Pi 自身模型鉴权规则，未配置鉴权的 provider（含 `auth.json` 中没有对应 OAuth handler 的自定义条目）会被 Pi 跳过在线刷新并隐藏在 `/model` 之外；本地无鉴权服务可配置占位 `apiKey`（如 `"ollama"`）或通过 `/login` 接入完整生命周期。
+- **离线 / 拉取失败**：指纹仍匹配时保留已存储的模型，否则保留 `models.json` 里手写的 `models`（如有）作为回退，命令触发的刷新会通过会话内 notify 显式警告，不静默降级；单个 provider 失败不影响其他 provider。
+- **凭据解析**（发现请求）：直接使用 Pi 核心解析并传入 `refreshModels` 的 `context.credential`（已处理运行期 key、`auth.json` 的 `api_key`/已注册 `oauth` 及过期 OAuth 自动刷新、以及 `models.json` 的 `$ENV_VAR` 和 `!command`）。发现请求中的自定义 `headers` 支持字面量与 `$ENV_VAR` / `${ENV_VAR}` 插值（`!command` 形式的 header 不会被发现请求发送，但 Pi 核心在鉴权解析阶段仍会按自身规则求值）。无 `context.credential` 的直接 `refreshModels` 调用回落到 `models.json` 的 `apiKey`（不执行 `!command`）。
 - 元数据缺失时，发现的模型默认参数为 `reasoning: true`、`input: ["text", "image"]`、cost 全 0、`contextWindow` 1M、`maxTokens` 64K、`compat.supportsDeveloperRole: false`。服务返回的元数据按下表替换这些默认值；provider 级 `compat` 会合并进每个发现的模型。
 - 发现的模型默认将 `thinkingLevelMap.xhigh` / `max` 设为 `null`，不再假定所有后端支持这些额外档位。标准档位仍沿用 Pi 默认映射。若服务支持额外档位，可在 provider 的 `compat.thinkingLevelMap` 中显式开启，也可将任一不支持的档位置为 `null`。
-- 非推理模型可设置 provider 的 `compat.reasoning: false`，让 `/thinking` 只提供 `off`。`reasoning` 和 `thinkingLevelMap` 会提取到模型顶层，其余 `compat` 字段（如 `supportsReasoningEffort`、`thinkingFormat`）正常转发。混合模型网关可用 `modelOverrides` 按 model.id 覆盖。旧缓存会在启动时应用当前推理配置，无需联网刷新。
+- 非推理模型可设置 provider 的 `compat.reasoning: false`，让 `/thinking` 只提供 `off`。`reasoning` 和 `thinkingLevelMap` 会提取到模型顶层，其余 `compat` 字段（如 `supportsReasoningEffort`、`thinkingFormat`）正常转发。混合模型网关可用 `modelOverrides` 按 model.id 覆盖。修改 `compat` 会使存储指纹失效并在下次在线刷新重新拉取；指纹匹配的已有存储条目会在启动时离线重新应用思考配置归一化。
 
 下面是本地非推理服务的配置；若要开启已确认支持的额外档位，改用 `"thinkingLevelMap": { "xhigh": "xhigh", "max": "max" }` 并移除 `"reasoning": false`。
 
@@ -118,6 +120,7 @@ pi install npm:pi-models-discovery
     "local": {
       "baseUrl": "http://127.0.0.1:8000/v1",
       "api": "openai-completions",
+      "apiKey": "local",
       "discoverModels": true,
       "compat": {
         "reasoning": false,

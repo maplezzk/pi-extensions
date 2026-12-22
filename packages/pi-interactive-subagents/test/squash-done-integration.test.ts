@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { installNoticeRenderer, resetNoticeRenderer } from "pi-extensions-i18n";
@@ -67,10 +70,16 @@ type Harness = {
     hasPendingMessages(): boolean;
     mode: "tui";
     ui: { notify(message: string): void; setWidget(): void };
+    shutdown(): void;
   };
   tools: RegisteredTool[];
   run(event: string, payload?: unknown): Promise<void>;
   sentUserMessages: string[];
+  /** 每次 sendUserMessage 时的分支 leaf id，用于断言提醒确实在压缩通知之后才排队。 */
+  sentUserMessageLeafIds: string[];
+  shutdownCalls: string[];
+  appendEntry(customType: string, data: unknown): void;
+  appendConversation(role: string, content: string): void;
   setIdle(value: boolean): void;
   setPending(value: boolean): void;
 };
@@ -101,6 +110,8 @@ function createHarness(options: HarnessOptions = {}): Harness {
   const busHandlers = new Map<string, BusHandler[]>();
   const tools: RegisteredTool[] = [];
   const sentUserMessages: string[] = [];
+  const sentUserMessageLeafIds: string[] = [];
+  const shutdownCalls: string[] = [];
   const initialBranch: SessionEntry[] = [
     {
       type: "message",
@@ -118,6 +129,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
     },
   ];
   let branch = [...initialBranch];
+  const currentLeafId = (): string => branch[branch.length - 1]?.id ?? "";
   let isIdle = options.isIdle ?? true;
   let hasPendingMessages = options.hasPendingMessages ?? false;
   let snapshotNumber = 0;
@@ -131,7 +143,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
         return "session-1";
       },
       getLeafId(): string {
-        return branch[branch.length - 1]?.id ?? "";
+        return currentLeafId();
       },
       branch(entryId: string): void {
         if (options.failBranch) throw new Error("branch failed");
@@ -152,6 +164,9 @@ function createHarness(options: HarnessOptions = {}): Harness {
     ui: {
       notify(_message: string): void {},
       setWidget(): void {},
+    },
+    shutdown(): void {
+      shutdownCalls.push("shutdown");
     },
   };
 
@@ -206,6 +221,7 @@ function createHarness(options: HarnessOptions = {}): Harness {
     },
     sendUserMessage(message: string): void {
       sentUserMessages.push(message);
+      sentUserMessageLeafIds.push(currentLeafId());
     },
     appendEntry(customType: string, data: unknown): void {
       snapshotNumber += 1;
@@ -240,6 +256,31 @@ function createHarness(options: HarnessOptions = {}): Harness {
     context,
     tools,
     sentUserMessages,
+    sentUserMessageLeafIds,
+    shutdownCalls,
+    appendEntry(customType: string, data: unknown): void {
+      snapshotNumber += 1;
+      branch.push({
+        type: "custom_message",
+        id: `entry-${snapshotNumber}`,
+        parentId: branch[branch.length - 1]?.id ?? null,
+        timestamp: "2026-01-01T00:00:04.000Z",
+        customType,
+        content: "",
+        details: asRecord(data),
+        display: true,
+      });
+    },
+    appendConversation(role: string, content: string): void {
+      snapshotNumber += 1;
+      branch.push({
+        type: "message",
+        id: `conversation-${snapshotNumber}`,
+        parentId: branch[branch.length - 1]?.id ?? null,
+        timestamp: "2026-01-01T00:00:05.000Z",
+        message: { role, content, timestamp: 5 },
+      });
+    },
     async run(event: string, payload: unknown = {}): Promise<void> {
       for (const handler of handlers.get(event) ?? []) await handler(payload, context);
     },
@@ -257,6 +298,13 @@ async function runSuccessfulNextUserSquash(
   shouldStartSession = true,
 ): Promise<void> {
   if (shouldStartSession) await harness.run("session_start");
+  await submitNextUserSquash(harness, [{ role: "assistant", stopReason: "toolUse" }]);
+}
+
+async function submitNextUserSquash(
+  harness: Harness,
+  agentEndMessages?: unknown[],
+): Promise<void> {
   const squashTool = harness.tools.find((tool) => tool.name === "session_squash");
   assert.ok(squashTool?.execute);
   const result = await squashTool.execute(
@@ -268,8 +316,21 @@ async function runSuccessfulNextUserSquash(
   );
   assert.equal(result.terminate, true);
   await harness.run("tool_call", { toolName: "session_squash" });
-  await harness.run("agent_end", { messages: [{ role: "assistant", stopReason: "toolUse" }] });
+  if (agentEndMessages) await harness.run("agent_end", { messages: agentEndMessages });
   await harness.run("agent_settled");
+}
+
+/** 模拟现场：正常 stop（带最后文本）→ 压缩提示作为 followUp 输入 → 压缩工具调用。 */
+async function runSquashAfterNormalStop(harness: Harness, text: string): Promise<void> {
+  await harness.run("session_start");
+  await harness.run("agent_start");
+  await harness.run("agent_end", {
+    messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text }] }],
+  });
+  // session-tools 在正常 stop 后投递压缩提示（extension 输入，不是人工接管）。
+  await harness.run("input", { source: "extension" });
+  await harness.run("agent_start");
+  await submitNextUserSquash(harness, [{ role: "assistant", stopReason: "toolUse" }]);
 }
 
 test("session squash completion reaches autonomous subagent once through the shared event bus", async (t) => {
@@ -353,5 +414,132 @@ test("shared squash event bus rejects unsafe producer and consumer states", asyn
         assert.equal(harness.sentUserMessages.length, 0, item.name);
       },
     );
+  }
+});
+
+test("notice appended after the squash event still reaches the autonomous child once", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  await withEnv(
+    { PI_SUBAGENT_INTERACTIVE: "0", PI_SUBAGENT_NUDGE_DELAY_MS: "1000" },
+    async (): Promise<void> => {
+      const harness = createHarness();
+      await runSquashAfterNormalStop(harness, "本轮结论：已修复入口校验");
+      // 现场形态：压缩事件落盘后紧接着出现 pi-extensions-notice，推进了 leaf。
+      harness.appendEntry("pi-extensions-notice", { tag: "session", text: "压缩完成" });
+      t.mock.timers.tick(1000);
+      assert.equal(harness.sentUserMessages.length, 1);
+      assert.match(harness.sentUserMessages[0] ?? "", /本轮结论：已修复入口校验/);
+      assert.match(harness.sentUserMessages[0] ?? "", /subagent_done/);
+      // 提醒不是自动交付：没有 shutdown、没有 .exit 上报。
+      assert.deepEqual(harness.shutdownCalls, []);
+    },
+  );
+});
+
+test("conversation after the squash event suppresses the reminder", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  await withEnv(
+    { PI_SUBAGENT_INTERACTIVE: "0", PI_SUBAGENT_NUDGE_DELAY_MS: "1000" },
+    async (): Promise<void> => {
+      const harness = createHarness();
+      await runSquashAfterNormalStop(harness, "本轮结论");
+      harness.appendConversation("user", "新的要求");
+      t.mock.timers.tick(1000);
+      assert.equal(harness.sentUserMessages.length, 0);
+    },
+  );
+});
+
+test("two consecutive next-user squashes remind once with the latest text", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  await withEnv(
+    { PI_SUBAGENT_INTERACTIVE: "0", PI_SUBAGENT_NUDGE_DELAY_MS: "1000" },
+    async (): Promise<void> => {
+      const harness = createHarness();
+      await runSquashAfterNormalStop(harness, "第一次结论");
+
+      await harness.run("agent_end", {
+        messages: [{ role: "assistant", stopReason: "stop", content: [{ type: "text", text: "第二次结论" }] }],
+      });
+      await submitNextUserSquash(harness);
+
+      t.mock.timers.tick(1000);
+      assert.equal(harness.sentUserMessages.length, 1);
+      assert.match(harness.sentUserMessages[0] ?? "", /第二次结论/);
+      assert.doesNotMatch(harness.sentUserMessages[0] ?? "", /第一次结论/);
+      assert.deepEqual(harness.shutdownCalls, []);
+    },
+  );
+});
+
+test("real next-user squash persists the notice after the snapshot and reminds afterwards", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  await withEnv(
+    { PI_SUBAGENT_INTERACTIVE: "0", PI_SUBAGENT_NUDGE_DELAY_MS: "1000" },
+    async (): Promise<void> => {
+      const harness = createHarness();
+      const fullText = `结论开头。\n${"细节段落。".repeat(1768)}\n仍然需要复用的收尾结论。`;
+      assert.ok(fullText.length > 8851);
+
+      await runSquashAfterNormalStop(harness, fullText);
+
+      // 真实生产者顺序：压缩快照先写入，通知条目（pi-extensions-notice）随后推进 leaf，
+      // 事件携带的 leafId 就是通知条目。
+      const branchAtEvent = harness.context.sessionManager.getBranch();
+      const squashIndex = branchAtEvent.findIndex((entry) => entry.customType === SESSION_SQUASH_TYPE);
+      const noticeIndex = branchAtEvent.findIndex((entry) => entry.customType === "pi-extensions-notice");
+      assert.ok(squashIndex >= 0, "the squash snapshot must be persisted");
+      assert.ok(noticeIndex > squashIndex, "the TUI notice is appended after the snapshot");
+      const noticeEntry = branchAtEvent[noticeIndex];
+      assert.equal(branchAtEvent[branchAtEvent.length - 1]?.id, noticeEntry?.id);
+
+      t.mock.timers.tick(1000);
+
+      assert.equal(harness.sentUserMessages.length, 1);
+      const reminder = harness.sentUserMessages[0] ?? "";
+      // 提醒在通知之后才排队：发送时的叶子已经是通知条目，而不是快照或更早的条目。
+      assert.equal(harness.sentUserMessageLeafIds[0], noticeEntry?.id);
+      // 事故现场的长度：8851 字以上的结论必须整段带到压缩后，而不是只保留前 2000 字。
+      assert.ok(reminder.includes(fullText), "the compacted child keeps the full normal answer");
+      assert.ok(reminder.includes("仍然需要复用的收尾结论。"));
+      // 仍然不是自动交付。
+      assert.deepEqual(harness.shutdownCalls, []);
+    },
+  );
+});
+
+test("oversized normal text keeps a read-only file next to the child session for reuse", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  const dir = mkdtempSync(join(tmpdir(), "squash-integration-text-"));
+  const sessionFile = join(dir, "child.jsonl");
+  try {
+    await withEnv(
+      {
+        PI_SUBAGENT_INTERACTIVE: "0",
+        PI_SUBAGENT_NUDGE_DELAY_MS: "1000",
+        PI_SUBAGENT_SESSION: sessionFile,
+      },
+      async (): Promise<void> => {
+        const harness = createHarness();
+        const fullText = `${ "开头记号\n" + "长".repeat(12_000 + 200) }\n末尾唯一标记-TAIL-9F3`;
+        await runSquashAfterNormalStop(harness, fullText);
+        harness.appendEntry("pi-extensions-notice", { tag: "session", text: "压缩完成" });
+        t.mock.timers.tick(1000);
+
+        assert.equal(harness.sentUserMessages.length, 1);
+        const reminder = harness.sentUserMessages[0] ?? "";
+        const path = `${sessionFile}.last-normal-text.md`;
+        assert.ok(!reminder.includes("末尾唯一标记-TAIL-9F3"), "the reminder must not inline oversized text");
+        assert.ok(reminder.includes(path), reminder);
+        assert.ok(reminder.includes(String(fullText.length)));
+        assert.equal(existsSync(`${sessionFile}.exit`), false, "no automatic delivery");
+
+        const raw = readFileSync(path, "utf8");
+        assert.ok(raw.includes("末尾唯一标记-TAIL-9F3"));
+        assert.match(raw, /entry=assistant-/);
+      },
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

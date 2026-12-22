@@ -25,10 +25,11 @@ import {
 	type SettingItem,
 	Text,
 } from "@earendil-works/pi-tui";
-import { createTranslator, loadCatalog } from "pi-extensions-i18n";
+import { NOTICE_TAG_COLOR, createTranslator, loadCatalog, notifyWithSource, type NoticeSource } from "pi-extensions-i18n";
 import { parseModelApis, type ModelApis } from "./model-apis.ts";
 
 const i18n = createTranslator(loadCatalog(new URL("../locales/index.json", import.meta.url)));
+const NOTICE_SOURCE: NoticeSource = { tag: "models", color: NOTICE_TAG_COLOR };
 
 /** `models.json` 里 api 类型的候选值。 */
 export const API_CHOICES = [
@@ -155,13 +156,6 @@ function toggleOptions(): PanelOption[] {
 /** api 类型候选项。 */
 function apiOptions(): PanelOption[] {
 	return API_CHOICES.map((value) => ({ label: value, value }));
-}
-
-/** 某个字段的候选表；文本和动作字段没有候选项。 */
-function fieldOptions(id: ProviderFieldId): PanelOption[] {
-	if (id === PROVIDER_FIELD.enabled) return toggleOptions();
-	if (id === PROVIDER_FIELD.api) return apiOptions();
-	return [];
 }
 
 /** 读取一个字段当前值的机器形态。 */
@@ -306,8 +300,11 @@ function actionRow(item: SettingItem): SettingItem {
 	return { ...item, values: [item.currentValue] };
 }
 
-/** 构造 provider 层的设置行。 */
-export function buildProviderItems(provider: PanelProvider): SettingItem[] {
+/** 构造 provider 层的设置行；传入 getCurrent 时子菜单读取最新编辑值，避免重复打开同一行回退旧值。 */
+export function buildProviderItems(
+	provider: PanelProvider,
+	getCurrent: () => PanelProvider = () => provider,
+): SettingItem[] {
 	return PROVIDER_ROWS.map((row) => {
 		const label = i18n.t(row.labelKey);
 		const description = i18n.t(row.descriptionKey);
@@ -339,7 +336,7 @@ export function buildProviderItems(provider: PanelProvider): SettingItem[] {
 				description,
 				currentValue,
 				submenu: (_current, done) =>
-					createTextSubmenu(readProviderField(provider, row.id), description, done,
+					createTextSubmenu(readProviderField(getCurrent(), row.id), description, done,
 						row.id === PROVIDER_FIELD.modelApis ? (value) => parseModelApis(value) !== undefined : undefined),
 			};
 		}
@@ -378,6 +375,38 @@ export interface PanelState {
 	actions: ProviderRowActions;
 }
 
+/** 打开单页 SettingsList 容器（标题 + 列表），复用于顶层与 provider 详情页。 */
+function openSettingsListPage<T>(
+	ctx: ExtensionCommandContext,
+	options: {
+		title: string;
+		items: SettingItem[];
+		maxVisible: number;
+		onChange(id: string, newValue: string, list: SettingsList, done: (value: T | undefined) => void): void;
+	},
+): Promise<T | undefined> {
+	return ctx.ui.custom<T | undefined>((tui, theme, _keybindings, done) => {
+		const container = new Container();
+		container.addChild(new Text(theme.fg("accent", theme.bold(options.title)), 1, 1));
+		const list = new SettingsList(
+			options.items,
+			options.maxVisible,
+			getSettingsListTheme(),
+			(id, newValue) => options.onChange(id, newValue, list, done),
+			() => done(undefined),
+		);
+		container.addChild(list);
+		return {
+			render: (width) => container.render(width),
+			invalidate: () => container.invalidate(),
+			handleInput: (data) => {
+				list.handleInput(data);
+				tui.requestRender();
+			},
+		};
+	});
+}
+
 /** 顶层列表：选中 provider 进第二层，选中「添加」走新增流程。 */
 async function openProviderPanel(
 	ctx: ExtensionCommandContext,
@@ -389,46 +418,27 @@ async function openProviderPanel(
 	/** 用户在子菜单里选择的动作结果。 */
 	let pending: { kind: "rediscover" } | { kind: "remove" } | undefined;
 
-	const settingsList = await ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
-		const container = new Container();
-		container.addChild(
-			new Text(theme.fg("accent", theme.bold(i18n.t("panelProviderTitle", { id: current.id }))), 1, 1),
-		);
-		const list = new SettingsList(
-			buildProviderItems(current),
-			PROVIDER_ROWS.length,
-			getSettingsListTheme(),
-			(id, newValue) => {
-				if (id === PROVIDER_FIELD.rediscover) {
-					pending = { kind: "rediscover" };
-					done(undefined);
-					return;
-				}
-				if (id === PROVIDER_FIELD.remove) {
-					pending = { kind: "remove" };
-					done(undefined);
-					return;
-				}
-				const next = applyProviderChange(current, id, newValue);
-				if (!next) return;
-				current = next;
-				state.onProviderChange(current);
-				list.updateValue(id, displayProviderValue(current, id as ProviderFieldId));
-			},
-			() => done(undefined),
-		);
-		container.addChild(list);
-		return {
-			/** 布局交给 Container。 */
-			render: (width) => container.render(width),
-			/** 无本地缓存。 */
-			invalidate: () => container.invalidate(),
-			/** 按键交给列表，并触发一次重绘。 */
-			handleInput: (data) => {
-				list.handleInput(data);
-				tui.requestRender();
-			},
-		};
+	await openSettingsListPage<string>(ctx, {
+		title: i18n.t("panelProviderTitle", { id: current.id }),
+		items: buildProviderItems(current, () => current),
+		maxVisible: PROVIDER_ROWS.length,
+		onChange: (id, newValue, list, done) => {
+			if (id === PROVIDER_FIELD.rediscover) {
+				pending = { kind: "rediscover" };
+				done(undefined);
+				return;
+			}
+			if (id === PROVIDER_FIELD.remove) {
+				pending = { kind: "remove" };
+				done(undefined);
+				return;
+			}
+			const next = applyProviderChange(current, id, newValue);
+			if (!next) return;
+			current = next;
+			state.onProviderChange(current);
+			list.updateValue(id, displayProviderValue(current, id as ProviderFieldId));
+		},
 	});
 
 	if (pending?.kind === "rediscover") {
@@ -480,7 +490,7 @@ async function askValidated(
 	if (!value) return undefined;
 	const failure = options.validate(value);
 	if (failure) {
-		ctx.ui.notify(i18n.t(failure.key, failure.params), "error");
+		notifyWithSource({ ctx, source: NOTICE_SOURCE, level: "error", message: i18n.t(failure.key, failure.params) });
 		return undefined;
 	}
 	return value;
@@ -519,31 +529,12 @@ export async function openDiscoveryPanel(
 ): Promise<void> {
 	while (true) {
 		const providers = state.getProviders();
-		const selection = await ctx.ui.custom<string | undefined>((tui, theme, _keybindings, done) => {
-			const container = new Container();
-			container.addChild(
-				new Text(theme.fg("accent", theme.bold(i18n.t("panelTitle", { count: providers.length }))), 1, 1),
-			);
-			const items = buildRootItems(providers);
-			const list = new SettingsList(
-				items,
-				Math.max(1, items.length),
-				getSettingsListTheme(),
-				(id) => done(id),
-				() => done(undefined),
-			);
-			container.addChild(list);
-			return {
-				/** 布局交给 Container。 */
-				render: (width) => container.render(width),
-				/** 无本地缓存。 */
-				invalidate: () => container.invalidate(),
-				/** 按键交给列表，并触发一次重绘。 */
-				handleInput: (data) => {
-					list.handleInput(data);
-					tui.requestRender();
-				},
-			};
+		const items = buildRootItems(providers);
+		const selection = await openSettingsListPage<string>(ctx, {
+			title: i18n.t("panelTitle", { count: providers.length }),
+			items,
+			maxVisible: Math.max(1, items.length),
+			onChange: (id, _newValue, _list, done) => done(id),
 		});
 
 		if (!selection) return;

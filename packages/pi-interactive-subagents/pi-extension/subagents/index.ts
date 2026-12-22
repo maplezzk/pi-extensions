@@ -66,6 +66,7 @@ import {
   seedSubagentSessionFile,
 } from "./session.ts";
 import {
+  type StatusConfig,
   type StatusSnapshot,
   type SubagentStatusState,
   advanceStatusState,
@@ -75,6 +76,7 @@ import {
   forceStatusAfterInterrupt,
   formatStatusAggregate,
   formatTransitionLine,
+  markWaitingBlocked,
   observeStatus,
   loadStatusConfig,
 } from "./status.ts";
@@ -84,6 +86,14 @@ import {
   type ActivityReadResult,
   type SubagentActivityState,
 } from "./activity.ts";
+import {
+  buildChildNudgeText,
+  clearChildNudgeFile,
+  resolveWaitingEscalation,
+  writeChildNudgeFile,
+  type WaitingEscalationAction,
+  type WaitingWatchdogState,
+} from "./waiting-watchdog.ts";
 
 const i18n = createTranslator(loadCatalog(new URL("../../locales/index.json", import.meta.url)));
 
@@ -197,7 +207,7 @@ const SubagentParams = Type.Object({
   interactive: Type.Optional(
     Type.Boolean({
       description:
-        "Mark the subagent as interactive (long-running, user drives the conversation in its own pane). When true, the main session is not woken by status transitions (stalled/recovered) for this subagent. If omitted, falls back to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit` (agents that auto-exit are autonomous and get stall pings; agents that don't are interactive and stay quiet).",
+        "Mark the subagent as interactive (long-running, user drives the conversation in its own pane). When true, the main session is not woken by status transitions (stalled/recovered) for this subagent. If omitted, falls back to the agent's `interactive` frontmatter, otherwise the inverse of `auto-exit` (agents that auto-exit are autonomous and get stall pings; agents that don't are interactive and stay quiet). A bare spawn without any agent definition is autonomous.",
     }),
   ),
   resumeSessionId: Type.Optional(
@@ -321,11 +331,15 @@ const EXTENSION_ENTRY_SUFFIXES = [".ts", ".js", ".mjs", ".cjs"] as const;
 const EXTENSION_DECLARATION_SUFFIX = ".d.ts";
 const EXTENSION_INDEX_FILE_NAMES = ["index.ts", "index.js", "index.mjs", "index.cjs"] as const;
 
+// 面板列出 Pi 已公开的内置扩展；手动填写的新名称由子进程中的 Pi 识别。
+const BUILTIN_EXTENSION_NAMES = ["codemode", "tool-search", "mcp", "llama.cpp"] as const;
+const EXTENSION_SOURCE_BUILTIN = "builtin" as const;
 const EXTENSION_SOURCE_PROJECT = "project" as const;
 const EXTENSION_SOURCE_GLOBAL = "global" as const;
 const EXTENSION_SOURCE_CONFIGURED = "configured" as const;
 
 type SubagentExtensionCandidateSource =
+  | typeof EXTENSION_SOURCE_BUILTIN
   | typeof EXTENSION_SOURCE_PROJECT
   | typeof EXTENSION_SOURCE_GLOBAL
   | typeof EXTENSION_SOURCE_CONFIGURED;
@@ -348,11 +362,16 @@ function isExtensionEntry(fileName: string): boolean {
   return EXTENSION_ENTRY_SUFFIXES.some((suffix) => fileName.endsWith(suffix)) && !fileName.endsWith(EXTENSION_DECLARATION_SUFFIX);
 }
 
-/** Resolve an extension path from the user config against the Pi agent directory. */
+function isBuiltinExtension(value: string): boolean {
+  return /^builtin:[\w.-]+$/.test(value);
+}
+
+// 内置扩展是 Pi 标识符，不是文件路径；发现、勾选与启动使用相同的键。
 function resolveSubagentExtensionPath(extensionPath: string, agentDir = getAgentConfigDir()): string {
+  if (isBuiltinExtension(extensionPath)) return extensionPath;
   if (extensionPath === "~") return homedir();
   if (extensionPath.startsWith(HOME_PREFIX)) return join(homedir(), extensionPath.slice(HOME_PREFIX.length));
-  return isAbsolute(extensionPath) ? extensionPath : join(agentDir, extensionPath);
+  return resolve(agentDir, extensionPath);
 }
 
 /** Read the Pi extension manifest fields needed to discover an installed entrypoint. */
@@ -378,7 +397,7 @@ function readExtensionManifest(extensionDir: string): { name?: string; extension
 /** Discover extension entrypoints in one Pi extension root without throwing on stale installs. */
 function discoverExtensionRoot(
   root: string,
-  source: Exclude<SubagentExtensionCandidateSource, "configured">,
+  source: typeof EXTENSION_SOURCE_PROJECT | typeof EXTENSION_SOURCE_GLOBAL,
 ): SubagentExtensionCandidate[] {
   if (!existsSync(root)) return [];
 
@@ -448,16 +467,20 @@ export function discoverSubagentExtensionCandidates(params: {
 } = {}): SubagentExtensionCandidate[] {
   const cwd = params.cwd ?? process.cwd();
   const agentDir = params.agentDir ?? getAgentConfigDir();
-  const candidates = [
+  const builtins = new Set(BUILTIN_EXTENSION_NAMES.map((name) => `builtin:${name}`));
+  const configured = params.configured ?? loadSubagentExtensionsConfig().extensions;
+  for (const entry of configured) {
+    if (isBuiltinExtension(entry)) builtins.add(entry);
+  }
+  const candidates: SubagentExtensionCandidate[] = [
+    ...Array.from(builtins, (path) => ({ path, label: path, source: EXTENSION_SOURCE_BUILTIN })),
     ...discoverExtensionRoot(join(cwd, ...PROJECT_EXTENSIONS_DIR), EXTENSION_SOURCE_PROJECT),
     ...discoverExtensionRoot(join(agentDir, GLOBAL_EXTENSIONS_DIR), EXTENSION_SOURCE_GLOBAL),
   ];
-  const known = new Set(candidates.map((candidate) => resolve(candidate.path)));
-  const configured = params.configured ?? loadSubagentExtensionsConfig().extensions;
+  const known = new Set(candidates.map((candidate) => candidate.path));
 
   for (const configuredPath of configured) {
-    const resolvedPath = resolveSubagentExtensionPath(configuredPath, agentDir);
-    const key = resolve(resolvedPath);
+    const key = resolveSubagentExtensionPath(configuredPath, agentDir);
     if (known.has(key)) continue;
     candidates.push({
       path: key,
@@ -471,11 +494,18 @@ export function discoverSubagentExtensionCandidates(params: {
   return candidates;
 }
 
-/** Load and resolve explicitly configured child-session extension paths that still exist. */
+// 用解析后的标识去重，保存时保留用户输入的相对路径和 ~/ 写法。
+function selectedExtensions(entries: readonly string[]): Map<string, string> {
+  const selected = new Map<string, string>();
+  for (const entry of entries) {
+    const key = resolveSubagentExtensionPath(entry);
+    if (isBuiltinExtension(key) || existsSync(key)) selected.set(key, entry);
+  }
+  return selected;
+}
+
 function getConfiguredSubagentExtensions(): string[] {
-  return loadSubagentExtensionsConfig().extensions
-    .map((extensionPath) => resolveSubagentExtensionPath(extensionPath))
-    .filter((extensionPath) => existsSync(extensionPath));
+  return [...selectedExtensions(loadSubagentExtensionsConfig().extensions).keys()];
 }
 
 /** Build the no-discovery flag and explicit extensions for a child Pi command. */
@@ -618,8 +648,11 @@ function resolveLaunchBehavior(agentDefs: AgentDefaults | null): {
  *      driven by the user in their own pane (planner) and stall pings are
  *      noise.
  *
- * When no agent defs exist at all (bare `subagent({ name, task })` call),
- * `autoExit` is undefined and the subagent is treated as interactive.
+ * When no agent defs exist at all (bare `subagent({ name, task })` call), no
+ * role was configured to be user-driven, so the spawn is autonomous. That keeps
+ * parent supervision, squash recovery and inbox nudges working for plain
+ * tasks; interactive behaviour always requires an explicit parameter, an agent
+ * definition, or a resumed session that resolved `autoExit: false`.
  */
 function resolveEffectiveInteractive(
   params: Static<typeof SubagentParams>,
@@ -627,7 +660,8 @@ function resolveEffectiveInteractive(
 ): boolean {
   if (params.interactive != null) return params.interactive;
   if (agentDefs?.interactive != null) return agentDefs.interactive;
-  return !(agentDefs?.autoExit ?? false);
+  if (agentDefs == null) return false;
+  return !(agentDefs.autoExit ?? false);
 }
 
 function loadAgentDefaults(agentName: string): AgentDefaults | null {
@@ -751,6 +785,8 @@ interface RunningSubagent {
   cli?: string;
   sentinelFile?: string;
   statusState: SubagentStatusState;
+  /** 连续等待期的催办进度；活动或 phase 变化即清空重新计时。 */
+  waitingWatchdog?: WaitingWatchdogState;
   /**
    * When true, status transitions (stalled/recovered) do not wake the parent
    * session via a steer message. The widget still updates locally. Used for
@@ -771,6 +807,17 @@ interface RunningSubagent {
 
 /** All currently running subagents, keyed by id. */
 const runningSubagents = new Map<string, RunningSubagent>();
+
+/**
+ * 移除运行中子 Agent，并清掉可能没被消费的催促 sidecar。
+ *
+ * 子 Agent 在 60 秒催办后一秒内自己完成上报时，sidecar 会留在子会话旁边；`subagent_resume`
+ * 的下一次空闲会读到它，把上一轮的催办带进新任务。收尾时清掉，恢复不再重放旧提醒。
+ */
+function forgetRunningSubagent(running: RunningSubagent): void {
+  runningSubagents.delete(running.id);
+  if (running.sessionFile) clearChildNudgeFile(running.sessionFile);
+}
 
 // ── Widget management ──
 
@@ -1013,6 +1060,7 @@ function observeRunningSubagent(running: RunningSubagent, observedAt = Date.now(
       waitingSince: read.activity.waitingSince,
       latestEvent: read.activity.latestEvent,
       activityLabel: activityLabel(read.activity),
+      hasUserTakeover: read.activity.hasUserTakeover === true,
     }, observedAt);
   } else {
     running.activityRead = { ok: false, reason: read.reason, error: read.error };
@@ -1133,54 +1181,212 @@ function handleSubagentInterrupt(
   };
 }
 
-function startStatusRefresh(pi: ExtensionAPI) {
-  if (!statusConfig.enabled || statusInterval) return;
+function resolveWaitingEpisodeKey(running: RunningSubagent): string {
+  return [
+    running.id,
+    running.statusState.lastActivitySequence ?? -1,
+    running.statusState.phase ?? "none",
+  ].join(":");
+}
+
+/**
+ * 子 Agent 是否属于等待催办范围（不看快照）：自主 Pi 子进程且有会话文件。
+ *
+ * 单独抽出：状态轮询开启判定与每个 tick 的计时都用同一条范围，不两套规则。
+ */
+function isWaitingWatchdogCandidate(
+  running: Pick<RunningSubagent, "interactive" | "cli" | "sessionFile">,
+): boolean {
+  return !running.interactive && running.cli !== "claude" && Boolean(running.sessionFile);
+}
+
+/**
+ * 推进一个运行中子 Agent 的等待期状态机，返回本 tick 要执行的动作。
+ *
+ * 只对 Pi 后端、非交互、有 sessionFile 且处于 waiting 的子 Agent 计时；`done` 不催办。
+ * 活动 `sequence`/`phase` 变化会改变 episodeKey，`waitingSinceMs` 前移也会重置，两者都
+ * 让每个里程碑在新等待期重新计一次。真实人工接管后立即退出催办范围，并清掉已写入、
+ * 尚未被消费的 sidecar：人已经在 pane 里，不能被父端插队，也不能让旧提醒在 resume 后重放。
+ */
+function advanceWaitingWatchdog(
+  running: RunningSubagent,
+  snapshot: StatusSnapshot,
+  now: number,
+): WaitingEscalationAction[] {
+  const isCandidate = isWaitingWatchdogCandidate(running)
+    && !running.statusState.hasUserTakeover;
+  const eligible = isCandidate
+    && snapshot.kind === "waiting"
+    && snapshot.statusLabel !== "done";
+
+  if (!eligible) {
+    if (running.statusState.hasUserTakeover && running.waitingWatchdog != null && running.sessionFile) {
+      clearChildNudgeFile(running.sessionFile);
+    }
+    running.waitingWatchdog = undefined;
+    return [];
+  }
+
+  const { nextState, actions } = resolveWaitingEscalation({
+    now,
+    episodeKey: resolveWaitingEpisodeKey(running),
+    waitingSinceMs: snapshot.waitingSinceMs,
+    previous: running.waitingWatchdog ?? null,
+  });
+  running.waitingWatchdog = nextState ?? undefined;
+  return actions;
+}
+
+/** 执行催办动作：子端写 sidecar，父端排队一条跟随消息并给 widget 加 blocked 标签。 */
+function applyWaitingAction(
+  pi: ExtensionAPI,
+  running: RunningSubagent,
+  action: WaitingEscalationAction,
+  snapshot: StatusSnapshot,
+  now: number,
+): void {
+  if (action.kind === "child-nudge") {
+    writeChildNudgeFile(running.sessionFile, {
+      id: running.id,
+      milestone: action.milestone,
+      text: buildChildNudgeText(action.milestone, running.name),
+      createdAt: now,
+    });
+    return;
+  }
+
+  // 定时器被挂起跨过 30/60 秒时，resolveWaitingEscalation 只发最高里程碑；这里补写一次
+  // 子端催办，让子 Agent 在父端唤醒之前还有机会自救。
+  if (action.skippedChildMilestone) {
+    writeChildNudgeFile(running.sessionFile, {
+      id: running.id,
+      milestone: action.skippedChildMilestone,
+      text: buildChildNudgeText(action.skippedChildMilestone, running.name),
+      createdAt: now,
+    });
+  }
+
+  running.statusState = markWaitingBlocked(running.statusState, now);
+  pi.sendMessage(
+    {
+      customType: "subagent_waiting_blocked",
+      content: i18n.t("waitingBlockedParent", {
+        name: running.name,
+        elapsed: snapshot.waitingDurationText ?? snapshot.elapsedText,
+      }),
+      display: true,
+      details: {
+        id: running.id,
+        name: running.name,
+        waitingSinceMs: snapshot.waitingSinceMs,
+      },
+    },
+    { deliverAs: "followUp", triggerTurn: true },
+  );
+}
+
+/** 停掉状态轮询；没有现存 interval 时是空操作。 */
+function stopStatusRefresh(): void {
+  if (!statusInterval) return;
+  clearInterval(statusInterval);
+  statusInterval = null;
+  (globalThis as any)[STATUS_INTERVAL_KEY] = null;
+}
+
+/**
+ * 单次状态刷新：观测每个运行中子 Agent、推进等待催办，并按需重绘 widget。
+ *
+ * 返回本次是否需要重绘 widget（`updateWidget` 在无 UI 会话里是空操作，测试靠返回值断言
+ * 接线）。空表不在这里处理，交给轮询器自己停表。
+ */
+/**
+ * 状态轮询是否应该启动。
+ *
+ * 状态显示（widget 右侧状态、stalled/recovered 播报）和自主子 Agent 的等待保护是两件事：
+ * `status.enabled` 为 `false` 只关闭显示，不能连带拆掉等待催办，否则用户在配置里关掉
+ * 状态栏就等于关掉事故里的自主止损。没有需要观战的自主子 Agent 时仍然不轮询。
+ */
+export function shouldStartStatusRefresh(
+  config: Pick<StatusConfig, "enabled">,
+  agents: Iterable<Pick<RunningSubagent, "interactive" | "cli" | "sessionFile">>,
+): boolean {
+  if (config.enabled) return true;
+  for (const running of agents) {
+    if (isWaitingWatchdogCandidate(running)) return true;
+  }
+  return false;
+}
+
+/**
+ * 单次状态刷新：观测每个运行中子 Agent、推进等待催办，并按需重绘 widget。
+ *
+ * 返回本次是否需要重绘 widget（`updateWidget` 在无 UI 会话里是空操作，测试靠返回值断言
+ * 接线）。空表不在这里处理，交给轮询器自己停表。
+ */
+function runStatusRefreshTick(
+  pi: ExtensionAPI,
+  now = Date.now(),
+  config: StatusConfig = statusConfig,
+): boolean {
+  const transitionLines: string[] = [];
+  let shouldRefreshWidget = false;
+
+  for (const running of runningSubagents.values()) {
+    observeRunningSubagent(running, now);
+    const { nextState, snapshot, transition } = advanceStatusState(running.statusState, now);
+    if (nextState.currentKind !== running.statusState.currentKind) {
+      shouldRefreshWidget = true;
+    }
+    running.statusState = nextState;
+
+    // Interactive subagents (long-running, user-driven) intentionally don't
+    // wake the parent session on stalled/recovered transitions — the user is
+    // working in the subagent's pane, and a steer message here would burn an
+    // orchestrator turn on a no-op "still waiting" ping. Widget still updates.
+    // 显示关闭时也不发普通状态播报：保护（90 秒唤醒）仍然生效。
+    if (transition && !running.interactive && config.enabled) {
+      transitionLines.push(formatTransitionLine(running.name, snapshot, transition));
+    }
+
+    // `waiting` 不升级 stalled，所以压缩后停在等待里的子 Agent 需要独立的连续等待催办。
+    // 这条是保护而不是展示，不受 `status.enabled` 影响。
+    const waitingActions = advanceWaitingWatchdog(running, snapshot, now);
+    if (waitingActions.length > 0) {
+      shouldRefreshWidget = true;
+      for (const action of waitingActions) {
+        applyWaitingAction(pi, running, action, snapshot, now);
+      }
+    }
+  }
+
+  if (shouldRefreshWidget) updateWidget();
+
+  if (transitionLines.length > 0) {
+    const capped = capStatusLines(transitionLines, config.lineLimit);
+    pi.sendMessage(
+      {
+        customType: "subagent_status",
+        content: formatStatusAggregate(transitionLines, config.lineLimit),
+        display: true,
+        details: { lines: capped.visibleLines, overflow: capped.overflow },
+      },
+      { triggerTurn: true, deliverAs: "steer" },
+    );
+  }
+
+  return shouldRefreshWidget;
+}
+
+function startStatusRefresh(pi: ExtensionAPI, config: StatusConfig = statusConfig) {
+  if (statusInterval || !shouldStartStatusRefresh(config, runningSubagents.values())) return;
 
   statusInterval = setInterval(() => {
-    if (runningSubagents.size === 0) {
-      if (statusInterval) {
-        clearInterval(statusInterval);
-        statusInterval = null;
-        (globalThis as any)[STATUS_INTERVAL_KEY] = null;
-      }
+    // 空表或（显示关闭时）已经没有需要盯的自主子 Agent：停表，交给下一次启动重新判断。
+    if (runningSubagents.size === 0 || !shouldStartStatusRefresh(config, runningSubagents.values())) {
+      stopStatusRefresh();
       return;
     }
-
-    const transitionLines: string[] = [];
-    const now = Date.now();
-    let shouldRefreshWidget = false;
-
-    for (const running of runningSubagents.values()) {
-      observeRunningSubagent(running, now);
-      const { nextState, snapshot, transition } = advanceStatusState(running.statusState, now);
-      if (nextState.currentKind !== running.statusState.currentKind) {
-        shouldRefreshWidget = true;
-      }
-      running.statusState = nextState;
-
-      // Interactive subagents (long-running, user-driven) intentionally don't
-      // wake the parent session on stalled/recovered transitions — the user is
-      // working in the subagent's pane, and a steer message here would burn an
-      // orchestrator turn on a no-op "still waiting" ping. Widget still updates.
-      if (transition && !running.interactive) {
-        transitionLines.push(formatTransitionLine(running.name, snapshot, transition));
-      }
-    }
-
-    if (shouldRefreshWidget) updateWidget();
-
-    if (transitionLines.length > 0) {
-      const capped = capStatusLines(transitionLines, statusConfig.lineLimit);
-      pi.sendMessage(
-        {
-          customType: "subagent_status",
-          content: formatStatusAggregate(transitionLines, statusConfig.lineLimit),
-          display: true,
-          details: { lines: capped.visibleLines, overflow: capped.overflow },
-        },
-        { triggerTurn: true, deliverAs: "steer" },
-      );
-    }
+    runStatusRefreshTick(pi, Date.now(), config);
   }, 1000);
 
   (globalThis as any)[STATUS_INTERVAL_KEY] = statusInterval;
@@ -1313,6 +1519,7 @@ function getSubagentExtensionsArgumentCompletions(argumentPrefix: string) {
 
 /** Return a localized source label for an extension candidate. */
 function extensionCandidateSourceLabel(source: SubagentExtensionCandidateSource): string {
+  if (source === EXTENSION_SOURCE_BUILTIN) return i18n.t("extensionCandidateBuiltin");
   if (source === EXTENSION_SOURCE_PROJECT) return i18n.t("extensionCandidateProject");
   if (source === EXTENSION_SOURCE_GLOBAL) return i18n.t("extensionCandidateGlobal");
   return i18n.t("extensionCandidateConfigured");
@@ -1321,7 +1528,7 @@ function extensionCandidateSourceLabel(source: SubagentExtensionCandidateSource)
 /** Format one candidate for the toggle-style slash-command chooser. */
 function formatExtensionCandidateOption(
   candidate: SubagentExtensionCandidate,
-  selected: ReadonlySet<string>,
+  selected: ReadonlyMap<string, string>,
 ): string {
   if (candidate.required) {
     return `● ${candidate.label} — ${i18n.t("extensionCandidateRequired")}`;
@@ -1329,8 +1536,9 @@ function formatExtensionCandidateOption(
   if (candidate.missing) {
     return `⚠ ${candidate.label} — ${i18n.t("extensionCandidateMissing")}`;
   }
-  const marker = selected.has(resolve(candidate.path)) ? "●" : "○";
-  return `${marker} ${candidate.label} — ${candidate.path} (${extensionCandidateSourceLabel(candidate.source)})`;
+  const marker = selected.has(candidate.path) ? "●" : "○";
+  const label = candidate.label === candidate.path ? candidate.label : `${candidate.label} — ${candidate.path}`;
+  return `${marker} ${extensionCandidateSourceLabel(candidate.source)} · ${label}`;
 }
 
 /** Edit explicit paths manually and return the entered values without persisting them. */
@@ -1368,7 +1576,7 @@ async function chooseSubagentExtensions(ctx: ExtensionContext): Promise<void> {
   }
 
   const configured = loadSubagentExtensionsConfig().extensions;
-  const configuredResolved = configured.map((extension) => resolveSubagentExtensionPath(extension));
+  let selected = selectedExtensions(configured);
   const requiredPath = resolve(join(SUBAGENTS_DIR, SUBAGENT_DONE_EXTENSION_FILE));
   const candidateMap = new Map<string, SubagentExtensionCandidate>();
   for (const candidate of [
@@ -1380,15 +1588,9 @@ async function chooseSubagentExtensions(ctx: ExtensionContext): Promise<void> {
     },
     ...discoverSubagentExtensionCandidates({ configured }),
   ]) {
-    const key = resolve(candidate.path);
-    if (!candidateMap.has(key)) candidateMap.set(key, candidate);
+    if (!candidateMap.has(candidate.path)) candidateMap.set(candidate.path, candidate);
   }
   const candidates = [...candidateMap.values()];
-  const selected = new Set(
-    configuredResolved
-      .filter((extensionPath) => existsSync(extensionPath))
-      .map((extensionPath) => resolve(extensionPath)),
-  );
 
   const candidateOptions = new Map<string, SubagentExtensionCandidate>();
   while (true) {
@@ -1405,23 +1607,22 @@ async function chooseSubagentExtensions(ctx: ExtensionContext): Promise<void> {
     const choice = await ctx.ui.select(i18n.t("extensionChooserTitle"), options);
     if (choice === undefined) return;
     if (choice === doneOption) {
-      saveSelectedSubagentExtensions(ctx, [...selected]);
+      saveSelectedSubagentExtensions(ctx, [...selected.values()]);
       return;
     }
     if (choice === manualOption) {
-      const manual = await editSubagentExtensionsManually(ctx, [...selected]);
+      const manual = await editSubagentExtensionsManually(ctx, [...selected.values()]);
       if (manual !== undefined) {
-        selected.clear();
-        for (const extension of manual) selected.add(resolveSubagentExtensionPath(extension));
+        // 手动输入的文件可能尚未安装；保留原文，启动时再检查是否存在。
+        selected = new Map(manual.map((entry) => [resolveSubagentExtensionPath(entry), entry]));
       }
       continue;
     }
 
     const candidate = candidateOptions.get(choice);
     if (!candidate || candidate.required || candidate.missing) continue;
-    const normalizedPath = resolve(candidate.path);
-    if (selected.has(normalizedPath)) selected.delete(normalizedPath);
-    else selected.add(normalizedPath);
+    if (selected.has(candidate.path)) selected.delete(candidate.path);
+    else selected.set(candidate.path, candidate.path);
   }
 }
 
@@ -1607,6 +1808,15 @@ export const __test__ = {
   buildPiPromptArgs,
   formatWidgetRightLabel,
   observeRunningSubagent,
+  advanceWaitingWatchdog,
+  applyWaitingAction,
+  resolveWaitingEpisodeKey,
+  isWaitingWatchdogCandidate,
+  shouldStartStatusRefresh,
+  runStatusRefreshTick,
+  startStatusRefresh,
+  stopStatusRefresh,
+  forgetRunningSubagent,
   resolveDenyTools,
   resolveLaunchDenyTools,
   resolveInterruptTarget,
@@ -2004,7 +2214,7 @@ async function watchSubagent(
       }
 
       closeSurface(surface);
-      runningSubagents.delete(running.id);
+      forgetRunningSubagent(running);
 
       return { name, task, summary, exitCode: result.exitCode, elapsed, ...(sessionId ? { claudeSessionId: sessionId } : {}) };
     }
@@ -2032,7 +2242,7 @@ async function watchSubagent(
     }
 
     closeSurface(surface);
-    runningSubagents.delete(running.id);
+    forgetRunningSubagent(running);
 
     return {
       name,
@@ -2054,7 +2264,7 @@ async function watchSubagent(
         `[watchSubagent] closeSurface FAILED surface=${surface} session=${sessionRef} err=${closeErr?.message ?? String(closeErr)}\n`,
       );
     }
-    runningSubagents.delete(running.id);
+    forgetRunningSubagent(running);
 
     if (signal.aborted) {
       return {
@@ -2107,11 +2317,7 @@ export default function subagentsExtension(pi: ExtensionAPI) {
       widgetInterval = null;
       (globalThis as any)[WIDGET_INTERVAL_KEY] = null;
     }
-    if (statusInterval) {
-      clearInterval(statusInterval);
-      statusInterval = null;
-      (globalThis as any)[STATUS_INTERVAL_KEY] = null;
-    }
+    stopStatusRefresh();
     const moduleAbort = (globalThis as any)[POLL_ABORT_KEY] as AbortController | undefined;
     if (moduleAbort) moduleAbort.abort();
     for (const [_id, agent] of runningSubagents) {

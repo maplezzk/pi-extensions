@@ -43,18 +43,18 @@ const SNAPSHOT = [
 const FULL_SUMMARY = `${INSTRUCTION}\n\n${SNAPSHOT}`;
 
 /** 构造一条 session_squash 自定义消息（字段与 Pi 的 CustomMessage 一致）。 */
-function squashMessage(overrides: Record<string, unknown> = {}): unknown {
+function squashMessage(overrides: Record<string, unknown> = {}, summary = FULL_SUMMARY): unknown {
   return {
     role: "custom",
     customType: SESSION_SQUASH_TYPE,
-    content: FULL_SUMMARY,
+    content: summary,
     display: true,
     timestamp: 0,
     details: {
       startEntryId: "u1",
       sourceLeafId: "a9",
       fromUserInputIndex: 3,
-      summary: FULL_SUMMARY,
+      summary,
       tokensBefore: 41400,
     },
     ...overrides,
@@ -80,6 +80,18 @@ function renderText(message: unknown, expanded = false): string {
     .replace(/\[bg:[^\]]*\]/g, "")
     .replace(/\[\/bg\]/g, "");
 }
+
+test("快照显示与正文长度无关：折叠不泄露正文，展开只去掉指令", () => {
+  for (const marker of ["【任务状态快照】", "[Task state snapshot]"]) {
+    for (const size of [1, 80, 2000]) {
+      const content = marker + " private-prompt\n\nvisible-body " + "x".repeat(size);
+      const message = squashMessage({}, content);
+      assert.doesNotMatch(renderText(message), /private-prompt|visible-body/);
+      assert.doesNotMatch(renderText(message, true), /private-prompt/);
+      assert.match(renderText(message, true), /visible-body/);
+    }
+  }
+});
 
 test("默认收起：只留一行状态，压缩正文不占屏幕", () => {
   const component = renderComponent(squashMessage());

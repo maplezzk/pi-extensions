@@ -42,6 +42,7 @@ import {
   formatStatusAggregate,
   formatStatusLine,
   formatTransitionLine,
+  markWaitingBlocked,
   observeStatus,
   loadStatusConfig,
   parseStatusConfig,
@@ -1011,6 +1012,84 @@ describe("subagent discovery", () => {
     });
   });
 
+  it("passes only opted-in built-ins alongside installed files and rereads changes", async () => {
+    await withIsolatedAgentEnv(async ({ globalDir }) => {
+      const { api, registeredCommands } = createMockExtensionApi();
+      subagentsModule.default(api);
+      const command = registeredCommands.find(({ name }) => name === "config:subagent");
+      const ctx = { hasUI: false, ui: { notify() {} } };
+      const entry = join(globalDir, "custom.ts");
+      writeFileSync(entry, "export default () => {};\n");
+      assert.deepEqual(testApi.buildChildExtensionArgs().slice(3), []);
+      await command.handler("extensions builtin:codemode,custom.ts,missing.ts,builtin:tool-search", ctx);
+      assert.deepEqual(testApi.buildChildExtensionArgs().slice(3), [
+        "--extension", "'builtin:codemode'", "--extension", shellEscape(entry), "--extension", "'builtin:tool-search'",
+      ]);
+      await command.handler("extensions clear", ctx);
+      assert.deepEqual(testApi.buildChildExtensionArgs().slice(3), []);
+    });
+  });
+
+  it("groups built-ins and round-trips chooser toggles without rewriting existing paths", async () => {
+    await withIsolatedAgentEnv(async ({ globalDir }) => {
+      const { api, registeredCommands } = createMockExtensionApi();
+      subagentsModule.default(api);
+      const command = registeredCommands.find(({ name }) => name === "config:subagent-extensions");
+      writeFileSync(join(globalDir, "custom.ts"), "export default () => {};\n");
+      saveSubagentExtensions(["custom.ts", "builtin:llama.cpp"]);
+      for (const marker of ["○", "●"]) {
+        let selections = 0;
+        await command.handler("", { hasUI: true, ui: {
+          notify() {},
+          select(_title: string, rows: string[]) {
+            assert.match(rows[0], /subagent-done\.ts/);
+            const builtins = rows.slice(1, 5);
+            for (const row of builtins) assert.match(row, /^(●|○) (Built-in|内置扩展) · builtin:/);
+            assert.match(rows[5], /custom\.ts/);
+            assert.deepEqual(builtins.map((row) => row.match(/builtin:([\w.-]+)/)?.[1]),
+              ["codemode", "tool-search", "mcp", "llama.cpp"]);
+            assert.ok(builtins[3].startsWith("●"));
+            if (selections++ === 0) {
+              assert.ok(builtins[0].startsWith(marker));
+              return builtins[0];
+            }
+            assert.equal(selections, 2);
+            assert.ok(!builtins[0].startsWith(marker));
+            return rows.at(-1);
+          },
+        } });
+        assert.equal(selections, 2);
+        assert.deepEqual(loadSubagentExtensionsConfig().extensions,
+          ["custom.ts", "builtin:llama.cpp", ...(marker === "○" ? ["builtin:codemode"] : [])]);
+      }
+    });
+  });
+
+  it("keeps manual built-in IDs literal, including ones added by a newer Pi", async () => {
+    await withIsolatedAgentEnv(async () => {
+      const { api, registeredCommands } = createMockExtensionApi();
+      subagentsModule.default(api);
+      const command = registeredCommands.find(({ name }) => name === "config:subagent-extensions");
+      let edited = false;
+      await command.handler("", {
+        hasUI: true,
+        ui: {
+          notify() {},
+          select(_title: string, rows: string[]) {
+            return rows.at(edited ? -1 : -2);
+          },
+          editor() {
+            edited = true;
+            return "builtin:future-tool\nbuiltin:codemode\nbuiltin:codemode\nnot-installed.ts";
+          },
+        },
+      });
+      assert.deepEqual(loadSubagentExtensionsConfig().extensions,
+        ["builtin:future-tool", "builtin:codemode", "not-installed.ts"]);
+      assert.deepEqual(testApi.getConfiguredSubagentExtensions(), ["builtin:future-tool", "builtin:codemode"]);
+    });
+  });
+
   it("skips configured extension paths that were uninstalled", async () => {
     await withIsolatedAgentEnv(async ({ globalDir }) => {
       const installedPath = join(globalDir, "extensions", "installed.ts");
@@ -1103,10 +1182,11 @@ describe("subagent discovery", () => {
       testApi.resolveEffectiveInteractive({ name: "A", task: "T" }, {}),
       true,
     );
-    // Bare spawns with no agent defs are interactive by default.
+    // Bare spawns without an agent definition are autonomous: nobody configured
+    // an interactive role, so the parent keeps supervision and squash recovery.
     assert.equal(
       testApi.resolveEffectiveInteractive({ name: "A", task: "T" }, null),
-      true,
+      false,
     );
   });
 
@@ -1143,6 +1223,21 @@ describe("subagent discovery", () => {
         { autoExit: true, interactive: false },
       ),
       true,
+    );
+    // The explicit parameter also wins when no agent definition exists at all.
+    assert.equal(
+      testApi.resolveEffectiveInteractive(
+        { name: "A", task: "T", interactive: true },
+        null,
+      ),
+      true,
+    );
+    assert.equal(
+      testApi.resolveEffectiveInteractive(
+        { name: "A", task: "T", interactive: false },
+        { autoExit: false },
+      ),
+      false,
     );
   });
 
@@ -2346,6 +2441,41 @@ describe("subagent status renderer", () => {
         );
       }
     }
+  });
+
+  it("labels a long waiting subagent as blocked until activity resumes", () => {
+    const testApi = (subagentsModule as any).__test__;
+    const now = Date.now();
+    let state = createStatusState({ source: "pi", startTimeMs: now - 120_000 });
+    state = observeStatus(state, {
+      snapshot: "present",
+      updatedAt: now - 90_000,
+      sequence: 1,
+      phase: "waiting",
+      waitingSince: now - 90_000,
+    }, now - 90_000);
+    state = markWaitingBlocked(state, now);
+
+    const widgetLines = testApi.renderSubagentWidgetLines(
+      [{ startTime: now - 120_000, name: "Worker", cli: "pi", statusState: state }],
+      120,
+    ).join("\n");
+    assert.match(widgetLines, /waiting 1m · blocked/);
+
+    const resumed = observeStatus(state, {
+      snapshot: "present",
+      updatedAt: now,
+      sequence: 2,
+      phase: "active",
+      active: true,
+      activeScope: "tool",
+    }, now);
+    const resumedLines = testApi.renderSubagentWidgetLines(
+      [{ startTime: now - 120_000, name: "Worker", cli: "pi", statusState: resumed }],
+      120,
+    ).join("\n");
+    assert.doesNotMatch(resumedLines, /blocked/);
+    assert.match(resumedLines, /active/);
   });
 });
 
