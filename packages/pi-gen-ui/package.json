@@ -1,6 +1,6 @@
 {
   "name": "pi-gen-ui",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Render json-render JSON specs as native Pi TUI panels through render_ui and compose_ui tools",
   "type": "module",
   "main": "./index.ts",
