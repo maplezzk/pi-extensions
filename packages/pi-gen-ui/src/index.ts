@@ -31,6 +31,8 @@ export {
   type CompositionStepInfo,
 } from "./compose.ts";
 export { createComposeUiTool, type ComposeUiDetails, type ComposeUiToolOptions } from "./compose-tool.ts";
+export { JUDGE_SATISFIED_THRESHOLD, judgeUi, renderSpecForJudge, type JudgeOptions, type JudgeOutcome, type JudgeRequirementVerdict } from "./judge.ts";
+export { createJudgeUiTool, type JudgeUiDetails, type JudgeUiToolOptions } from "./judge-tool.ts";
 export {
   DEFAULT_CONFIG,
   loadConfig,

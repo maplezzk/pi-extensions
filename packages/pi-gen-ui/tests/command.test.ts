@@ -182,6 +182,17 @@ test("the model argument sets a model and default clears it again", async () => 
   assert.equal(readConfig().composition.model, "");
 });
 
+test("the escalate argument sets and clears the fallback model", async () => {
+  const harness = await createHarness();
+  await harness.run("escalate pplx-decider-latest");
+  assert.equal(readConfig().composition.escalateModel, "pplx-decider-latest");
+  await harness.run("escalate off");
+  assert.equal(readConfig().composition.escalateModel, "");
+  await harness.run("escalate jev-fallback");
+  await harness.run("escalate default");
+  assert.equal(readConfig().composition.escalateModel, "");
+});
+
 test("the composition argument toggles the composer", async () => {
   const harness = await createHarness();
   await harness.run("composition off");

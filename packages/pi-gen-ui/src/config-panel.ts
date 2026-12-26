@@ -54,6 +54,7 @@ export const PANEL_FIELD = {
 	compositionEnabled: "composition.enabled",
 	provider: "composition.provider",
 	model: "composition.model",
+	escalateModel: "composition.escalateModel",
 	apiKeyEnv: "composition.apiKeyEnv",
 	endpoint: "composition.endpoint",
 	timeoutMs: "composition.timeoutMs",
@@ -161,6 +162,11 @@ function modelOptions(models: readonly ModelRef[]): PanelOption[] {
 	return options;
 }
 
+/** Candidate list for the escalation model: an explicit off entry first. */
+function escalateModelOptions(models: readonly ModelRef[]): PanelOption[] {
+	return [{ label: i18n.t("configEscalateOff"), value: "" }, ...modelOptions(models).slice(1)];
+}
+
 /** Display label for a stored value; an unlisted value is shown as-is. */
 export function optionLabelForValue(options: readonly PanelOption[], value: string): string {
 	return options.find((option) => option.value === value)?.label ?? value;
@@ -203,6 +209,13 @@ const PANEL_FIELDS: readonly PanelField[] = [
 		descriptionKey: "configDescModel",
 		search: true,
 	},
+	{
+		id: PANEL_FIELD.escalateModel,
+		kind: "choice",
+		labelKey: "configLabelEscalateModel",
+		descriptionKey: "configDescEscalateModel",
+		search: true,
+	},
 	{ id: PANEL_FIELD.apiKeyEnv, kind: "text", labelKey: "configLabelApiKeyEnv", descriptionKey: "configDescApiKeyEnv" },
 	{ id: PANEL_FIELD.endpoint, kind: "text", labelKey: "configLabelEndpoint", descriptionKey: "configDescEndpoint" },
 	{ id: PANEL_FIELD.timeoutMs, kind: "choice", labelKey: "configLabelTimeout", descriptionKey: "configDescTimeout" },
@@ -212,6 +225,17 @@ const PANEL_FIELDS: readonly PanelField[] = [
 export const PANEL_FIELD_IDS: readonly string[] = PANEL_FIELDS.map((field) => field.id);
 
 /** Candidate list of one field; text fields have none. */
+function offeredOptions(id: PanelFieldId, models: readonly ModelRef[], initial: JsonRenderConfig): PanelOption[] {
+	const options = fieldOptions(id, models);
+	if (id === PANEL_FIELD.model || id === PANEL_FIELD.escalateModel) {
+		const stored = readField(initial, id);
+		if (stored && !options.some((option) => option.value === stored)) {
+			options.push({ label: stored, value: stored });
+		}
+	}
+	return options;
+}
+
 function fieldOptions(id: PanelFieldId, models: readonly ModelRef[]): PanelOption[] {
 	switch (id) {
 		case PANEL_FIELD.enabled:
@@ -225,6 +249,8 @@ function fieldOptions(id: PanelFieldId, models: readonly ModelRef[]): PanelOptio
 			return providerOptions();
 		case PANEL_FIELD.model:
 			return modelOptions(models);
+		case PANEL_FIELD.escalateModel:
+			return escalateModelOptions(models);
 		case PANEL_FIELD.timeoutMs:
 			return numberOptions(TIMEOUT_VALUES);
 		default:
@@ -247,6 +273,8 @@ function readField(config: JsonRenderConfig, id: PanelFieldId): string {
 			return config.composition.provider;
 		case PANEL_FIELD.model:
 			return config.composition.model;
+		case PANEL_FIELD.escalateModel:
+			return config.composition.escalateModel;
 		case PANEL_FIELD.apiKeyEnv:
 			return config.composition.apiKeyEnv;
 		case PANEL_FIELD.endpoint:
@@ -271,6 +299,8 @@ function writeField(config: JsonRenderConfig, id: PanelFieldId, value: string): 
 			return withComposition(config, { provider: value as CompositionProvider });
 		case PANEL_FIELD.model:
 			return withComposition(config, { model: value });
+		case PANEL_FIELD.escalateModel:
+			return withComposition(config, { escalateModel: value });
 		case PANEL_FIELD.apiKeyEnv:
 			return withComposition(config, { apiKeyEnv: value });
 		case PANEL_FIELD.endpoint:
@@ -394,7 +424,7 @@ export function buildSettingItems(
 	return PANEL_FIELDS.map((field) => {
 		const label = i18n.t(field.labelKey);
 		const description = i18n.t(field.descriptionKey);
-		const options = fieldOptions(field.id, models);
+		const options = offeredOptions(field.id, models, config);
 		const stored = readField(config, field.id);
 		const currentValue =
 			field.kind === "text"
@@ -443,11 +473,13 @@ export function applyPanelChange(
 	id: string,
 	value: string,
 	models: readonly ModelRef[] = [],
+	initial: JsonRenderConfig = config,
 ): JsonRenderConfig | undefined {
 	const field = PANEL_FIELDS.find((candidate) => candidate.id === id);
 	if (!field) return undefined;
 	if (field.kind === "text") return normalizeConfig(writeField(config, field.id, value));
-	const stored = optionValueFromLabel(fieldOptions(field.id, models), value);
+	const options = offeredOptions(field.id, models, initial);
+	const stored = optionValueFromLabel(options, value);
 	if (stored === undefined) return undefined;
 	return normalizeConfig(writeField(config, field.id, stored));
 }
@@ -471,12 +503,15 @@ export async function openConfigPanel(
 		const container = new Container();
 		container.addChild(new Text(theme.fg("accent", theme.bold(i18n.t("configMenuTitle"))), 1, 1));
 
+		// Decode labels against the same choices the submenu offered, while editing live settings.
+		const initial = handlers.getConfig();
+		const models = [...handlers.getModels()];
 		const settingsList = new SettingsList(
-			buildSettingItems(handlers.getConfig(), handlers.getModels()),
+			buildSettingItems(initial, models),
 			PANEL_FIELDS.length,
 			getSettingsListTheme(),
 			(id, newValue) => {
-				const next = applyPanelChange(handlers.getConfig(), id, newValue, handlers.getModels());
+				const next = applyPanelChange(handlers.getConfig(), id, newValue, models, initial);
 				if (next) handlers.onChange(next);
 			},
 			() => done(undefined),

@@ -6,6 +6,7 @@
     "enabled": true,
     "provider": "auto",
     "model": "",
+    "escalateModel": "",
     "apiKeyEnv": "",
     "endpoint": "",
     "timeoutMs": 10000

@@ -2,12 +2,13 @@
 
 `pi-gen-ui` renders [json-render](https://json-render.dev) JSON specs as native Pi terminal panels. The model describes a UI as a flat spec, and the extension draws it in the transcript with real terminal widgets: tables, bar charts, sparklines, callouts, timelines, and keyboard-driven inputs.
 
-Two tools:
+### Tools
 
 | Tool | What it does |
 | --- | --- |
 | `render_ui` | Renders a spec you author. Full control over the element tree. |
 | `compose_ui` | Hands layout selection to TypeSafe's decision model (Jev) over candidate elements you supply. Requires an API key; see [Composition](#composition-optional). |
+| `judge_ui` | Check explicit requirements with TypeSafe on request. May incur charges. |
 
 ## What it changes
 
@@ -106,11 +107,17 @@ Requirements and caveats:
 
 The `typesafe` transport exists because core hard-codes Vercel AI Gateway's endpoint and exposes no base URL. Rather than patching core, this package injects a `fetch` through core's own `fetch` option: it rewrites the request to TypeSafe's endpoint, adds the `model` field TypeSafe requires, and folds TypeSafe's `answers[].confidence` and `usage.input_tokens` back into the shape core validates. TypeSafe's endpoint speaks the same `{ state, questions }` protocol and the same `choice` question type, so no prompt or candidate changes are involved.
 
+## Optional verification
+
+Use `judge_ui` only when the user explicitly requests verification. Enable the extension and composition, then configure direct TypeSafe access (`TYPESAFE_API_KEY` by default). Gateway-only and offline sessions should skip it. Never retry a missing key or a failed check automatically.
+
+Pass `requirements` and either `artifact` text or a valid `spec`. The tool sends the text or rendered panel and requirements to the configured endpoint, which may incur a charge. It reports a probability for each requirement and considers 0.7 or higher satisfied. An explicit `model` overrides `composition.escalateModel`, then `composition.model` or its provider default.
+
 ## Configuration
 
 `<Pi agent dir>/extensions/pi-gen-ui/config.json` (`PI_CODING_AGENT_DIR` is honored):
 
-The package ships **disabled** — `render_ui` and `compose_ui` are both refused until you turn it on with `/config:gen-ui enable` or set `enabled` to `true`.
+The package ships **disabled** — all three tools refuse requests until you turn it on with `/config:gen-ui enable` or set `enabled` to `true`.
 
 ```json
 {
@@ -121,6 +128,7 @@ The package ships **disabled** — `render_ui` and `compose_ui` are both refused
     "enabled": true,
     "provider": "auto",
     "model": "",
+    "escalateModel": "",
     "apiKeyEnv": "",
     "endpoint": "",
     "timeoutMs": 10000
@@ -133,9 +141,10 @@ The package ships **disabled** — `render_ui` and `compose_ui` are both refused
 | `enabled` | Whether `render_ui` renders panels at all. Defaults to `false`, so the tools stay off until you opt in. |
 | `maxResultLines` | Transcript lines a tool result shows before it collapses behind an expand hint. |
 | `interactiveView` | `auto` opens the panel only for specs with interactive components, `always` always opens it, `never` never does. A per-call `interactive` argument overrides it. |
-| `composition.enabled` | Whether `compose_ui` is offered. |
+| `composition.enabled` | Enable composition and explicit UI verification. |
 | `composition.provider` | `auto` (default) prefers TypeSafe and falls back to the gateway; `typesafe` and `gateway` pin one transport. |
 | `composition.model` | Evaluation model id. Empty uses the provider default: `jev-latest` for TypeSafe, `typesafe-ai/jev` for the gateway. |
+| `composition.escalateModel` | Optional fallback for empty layouts or a lone element from multiple candidates. A different model gets one extra attempt. Empty disables escalation. |
 | `composition.apiKeyEnv` | Environment variable holding the key. Empty uses the provider default (`TYPESAFE_API_KEY` or `AI_GATEWAY_API_KEY`). |
 | `composition.endpoint` | TypeSafe endpoint override. Empty uses `https://api.typesafe.ai/v1/systemone`. |
 | `composition.timeoutMs` | Per-evaluation timeout. |
@@ -145,10 +154,11 @@ The commands:
 ```text
 /config:gen-ui                    # open the configuration panel
 /config:gen-ui status             # print the effective configuration
-/config:gen-ui enable|disable     # master switch for both tools
+/config:gen-ui enable|disable     # master switch for all three tools
 /config:gen-ui reset              # restore defaults
 /config:gen-ui provider <auto|typesafe|gateway>
 /config:gen-ui model <id>         # "default" restores the transport default
+/config:gen-ui escalate <id|off>  # set or clear the fallback model
 /config:gen-ui composition <on|off>
 /config:gen-ui catalog            # regenerate the component reference and print its path
 /gen-ui                           # alias

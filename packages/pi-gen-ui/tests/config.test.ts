@@ -17,7 +17,13 @@ test("normalizeConfig clamps numeric fields and accepts valid overrides", () => 
     enabled: false,
     maxResultLines: 100000,
     interactiveView: "never",
-    composition: { enabled: false, provider: "typesafe", model: "  jev-latest  ", timeoutMs: 10 },
+    composition: {
+      enabled: false,
+      provider: "typesafe",
+      model: "  jev-latest  ",
+      escalateModel: "  jev-fallback  ",
+      timeoutMs: 10,
+    },
   });
   assert.equal(normalized.enabled, false);
   assert.equal(normalized.maxResultLines, 500);
@@ -26,6 +32,7 @@ test("normalizeConfig clamps numeric fields and accepts valid overrides", () => 
     enabled: false,
     provider: "typesafe",
     model: "jev-latest",
+    escalateModel: "jev-fallback",
     apiKeyEnv: "",
     endpoint: "",
     timeoutMs: 500,
@@ -45,6 +52,7 @@ test("normalizeConfig keeps composition defaults when only some fields are set",
     model: "custom/model",
   });
   assert.deepEqual(normalizeConfig({ composition: { model: "   " } }).composition, DEFAULT_CONFIG.composition);
+  assert.deepEqual(normalizeConfig({ composition: { escalateModel: "   " } }).composition, DEFAULT_CONFIG.composition);
 });
 
 test("the shipped example configuration matches the defaults", () => {

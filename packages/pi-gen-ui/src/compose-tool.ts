@@ -3,7 +3,7 @@ import { Container, Text } from "@earendil-works/pi-tui";
 import type { Spec, StateModel } from "@json-render/core";
 import { Type } from "typebox";
 import { catalogDocPath } from "./agent-dir.ts";
-import { composeSpec, resolveComposition, validateCandidates, type CompositionAvailability, type CompositionStepInfo } from "./compose.ts";
+import { composeSpecEscalating, resolveComposition, validateCandidates, type CompositionAvailability, type CompositionStepInfo } from "./compose.ts";
 import { StaticPanel, errorText, openInteractivePanel, progressText } from "./panel.ts";
 import { specIsInteractive } from "./tool.ts";
 import { i18n } from "./i18n.ts";
@@ -72,6 +72,10 @@ export interface ComposeUiDetails {
   elapsedMs: number;
   /** Input tokens reported by the gateway, when available. */
   inputTokens: number | null;
+  /** Model that produced the final spec when known. */
+  model?: string;
+  /** Models discarded because their tree was hollow. */
+  escalatedFrom?: string[];
 }
 
 /** Options for the tool factory. */
@@ -152,13 +156,16 @@ export function createComposeUiTool(
       let steps = 0;
       let elapsedMs = 0;
       let inputTokens: number | null = null;
+      let usedModel: string | undefined;
+      let escalatedFrom: string[] = [];
 
       try {
-        for await (const event of composeSpec({
+        for await (const event of composeSpecEscalating({
           prompt: params.prompt,
           candidates: params.candidates ?? [],
           apiKey: resolved.apiKey,
           model: resolved.model,
+          ...(resolved.escalateModel === undefined ? {} : { escalateModel: resolved.escalateModel }),
           provider: resolved.provider,
           timeoutMs: config.composition.timeoutMs,
           ...(resolved.endpoint === undefined ? {} : { endpoint: resolved.endpoint }),
@@ -168,6 +175,8 @@ export function createComposeUiTool(
           ...(params.maxElements === undefined ? {} : { maxElements: params.maxElements }),
           signal,
         })) {
+          if (event.model) usedModel = event.model;
+          if (event.escalatedFrom) escalatedFrom = event.escalatedFrom;
           if (event.type === "step") {
             spec = event.spec;
             steps = event.step.index;
@@ -176,7 +185,7 @@ export function createComposeUiTool(
             // rendering the composition model is built for.
             onUpdate?.({
               content: [{ type: "text", text: progress }],
-              details: { ...base, spec, progress, steps, elapsedMs: event.step.elapsedMs, inputTokens },
+              details: { ...base, spec, progress, steps, elapsedMs: event.step.elapsedMs, inputTokens, model: usedModel, escalatedFrom },
             });
             continue;
           }
@@ -189,7 +198,10 @@ export function createComposeUiTool(
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const text = i18n.t("composeFailed", { error: message, catalog: catalogPath });
-        return { content: [{ type: "text", text }], details: { ...base, spec: spec ?? undefined, error: text } };
+        return {
+          content: [{ type: "text", text }],
+          details: { ...base, spec: spec ?? undefined, error: text, model: usedModel, escalatedFrom },
+        };
       }
 
       if (!spec) {
@@ -199,7 +211,7 @@ export function createComposeUiTool(
         );
         return {
           content: [{ type: "text", text }],
-          details: { ...base, error: text, stopReason, steps, elapsedMs, inputTokens },
+          details: { ...base, error: text, stopReason, steps, elapsedMs, inputTokens, model: usedModel, escalatedFrom },
         };
       }
 
@@ -227,6 +239,14 @@ export function createComposeUiTool(
           elapsed: elapsedMs,
         }),
       ];
+      if (usedModel) {
+        parts.push(
+          i18n.t("composeModelNote", {
+            model: usedModel,
+            escalated: escalatedFrom.length > 0 ? i18n.t("composeEscalatedFrom", { models: escalatedFrom.join(", ") }) : "",
+          }),
+        );
+      }
       if (stopReason === "limit") parts.push(i18n.t("composeStoppedAtLimit", { catalog: catalogPath }));
       if (interacted && state) parts.push(i18n.t("resultInteractive", { state: JSON.stringify(state) }));
       if (warnings.length > 0) {
@@ -240,7 +260,20 @@ export function createComposeUiTool(
 
       return {
         content: [{ type: "text", text: parts.join("\n\n") }],
-        details: { spec, warnings, progress, state, interacted, stopReason, steps, elapsedMs, inputTokens },
+        details: {
+          ...base,
+          spec,
+          warnings,
+          progress,
+          state,
+          interacted,
+          stopReason,
+          steps,
+          elapsedMs,
+          inputTokens,
+          model: usedModel,
+          escalatedFrom,
+        },
       };
     },
 

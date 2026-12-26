@@ -20,6 +20,7 @@ import {
 	type CompositionAvailability,
 } from "./compose.ts";
 import { createComposeUiTool } from "./compose-tool.ts";
+import { createJudgeUiTool } from "./judge-tool.ts";
 import { openConfigPanel } from "./config-panel.ts";
 import { createRenderUiTool } from "./tool.ts";
 import { i18n } from "./i18n.ts";
@@ -42,6 +43,7 @@ const COMMAND_ACTIONS = [
 	"reset",
 	"provider",
 	"model",
+	"escalate",
 	"composition",
 	"catalog",
 ] as const;
@@ -57,6 +59,7 @@ const COMMAND_ARGUMENTS: readonly string[] = [
 	"composition on",
 	"composition off",
 	"model default",
+	"escalate off",
 	...COMPOSITION_PROVIDERS.map((provider) => `provider ${provider}`),
 ];
 
@@ -88,7 +91,9 @@ function writeCatalogReference(): string {
 function compositionState(availability: CompositionAvailability, config: JsonRenderConfig): string {
   if (!availability.available) return availability.reason ?? "unavailable";
   const resolved = resolveComposition({ config });
-  return resolved ? `${resolved.provider} (${resolved.keyEnv}, ${resolved.model})` : "available";
+  if (!resolved) return "available";
+  const ladder = resolved.escalateModel ? `${resolved.model} -> ${resolved.escalateModel}` : resolved.model;
+  return `${resolved.provider} (${resolved.keyEnv}, ${ladder})`;
 }
 
 /** Error text for notices, so a thrown non-Error still reports something usable. */
@@ -97,7 +102,7 @@ function errorText(error: unknown): string {
 }
 
 /**
- * Register the render_ui tool, the optional compose_ui tool, and the configuration command.
+ * Register render_ui, judge_ui, optional compose_ui, and the configuration command.
  *
  * Whether the installed `@json-render/core` still exports the experimental composer is the one
  * gate that cannot change while the session runs, so it alone decides registration. Every other
@@ -124,6 +129,7 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
   if (coreSupports) {
     pi.registerTool(createComposeUiTool({ getConfig: () => config, getAvailability: availability }));
   }
+  pi.registerTool(createJudgeUiTool({ getConfig: () => config }));
 
   pi.on("session_start", (_event, ctx) => {
     if (configError !== undefined) {
@@ -229,6 +235,22 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
     );
   }
 
+  /** Set or clear the model retried after a hollow first pass. */
+  function setEscalateModel(value: string, ctx: ExtensionCommandContext): void {
+    const trimmed = value.trim();
+    if (!trimmed) {
+      notify(ctx, i18n.t("commandUsage"), "warning");
+      return;
+    }
+    const cleared = trimmed === MODEL_DEFAULT_VALUE || trimmed === "off" || trimmed === "none";
+    applyConfig(ctx, withComposition(config, { escalateModel: cleared ? "" : trimmed }));
+    notify(
+      ctx,
+      i18n.t("escalateModelSet", { model: cleared ? i18n.t("configEscalateOff") : trimmed }),
+      "info",
+    );
+  }
+
   /** Turn composition on or off. */
   function setComposition(value: string, ctx: ExtensionCommandContext): void {
     const on = COMPOSITION_ON_VALUES.includes(value);
@@ -298,6 +320,9 @@ export default async function jsonRenderExtension(pi: ExtensionAPI): Promise<voi
         return;
       case "model":
         setModel(rest, ctx);
+        return;
+      case "escalate":
+        setEscalateModel(rest, ctx);
         return;
       case "composition":
         setComposition(rest, ctx);
