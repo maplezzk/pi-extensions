@@ -1,15 +1,29 @@
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, isAbsolute, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   parse,
   type Command,
   type Node,
   type ParsedScript,
   type Pipeline,
-  type Redirect,
   type Word,
   type WordPart,
 } from "unbash";
+import {
+  classifyBashRunner,
+  collectCommandsAndRedirects,
+  collectNestedScriptsFromArithmetic,
+  collectNestedScriptsFromCommand,
+  collectNestedScriptsFromRedirects,
+  collectNestedScriptsFromTestExpression,
+  collectNestedScriptsFromWord,
+  commandBaseName,
+  extractInlineCodeArguments,
+  MAX_BASH_RECURSION_DEPTH,
+  unwrapBashCommand,
+  wordHasDynamicExpansion,
+} from "./bash-ast-utils.ts";
 
 export type TransparencyFailureCode =
   | "decode-to-exec"
@@ -48,7 +62,6 @@ export const MAX_EXTRACTED_SCRIPT_CHARS = 20_000;
 
 const MAX_INSPECTED_SCRIPTS = 20;
 const SCRIPT_TRUNCATION_MARKER = "\n... [truncated]";
-const MAX_BASH_RECURSION_DEPTH = 4;
 
 const WORKSPACE_SCRIPT_EXTENSIONS = new Set([
   ".sh",
@@ -65,21 +78,6 @@ const WORKSPACE_SCRIPT_EXTENSIONS = new Set([
 const SHELL_EXTENSIONS = new Set([".sh", ".bash", ".zsh"]);
 const PYTHON_EXTENSIONS = new Set([".py"]);
 const JS_TS_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".ts", ".mts"]);
-
-const COMMAND_WRAPPERS = new Set(["env", "nohup", "time", "command", "builtin", "exec"]);
-const SHELL_EXECUTORS = new Set(["sh", "bash", "zsh", "dash", "ksh", "source", "."]);
-const PYTHON_EXECUTORS = /^python(?:\d+(?:\.\d+)*)?$/i;
-const NODE_EXECUTORS = new Set(["node", "nodejs", "tsx", "ts-node", "deno", "bun"]);
-const PERL_EXECUTORS = new Set(["perl"]);
-const RUBY_EXECUTORS = new Set(["ruby"]);
-
-const INLINE_CODE_FLAGS_BY_RUNNER: Record<string, Set<string>> = {
-  shell: new Set(["-c"]),
-  python: new Set(["-c"]),
-  node: new Set(["-e", "--eval", "-p", "--print"]),
-  perl: new Set(["-e", "-E"]),
-  ruby: new Set(["-e"]),
-};
 
 const FLAGS_WITH_VALUE = new Set([
   "-m",
@@ -99,6 +97,9 @@ const FLAGS_WITH_VALUE = new Set([
   "-o",
 ]);
 
+const NODE_PRELOAD_VALUE_FLAGS = new Set(["-r", "--require", "--import", "--loader"]);
+const INPUT_REDIRECT_OPERATORS = new Set(["<", "<>"]);
+
 const ANSI_C_OBFUSCATED_ESCAPE = /\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[0-7]{1,3})/;
 const DYNAMIC_PARSE_ERROR_HINT = /(\$\(|`|\$\{|\$'|\beval\b|\bbase64\b|\bxxd\b)/i;
 
@@ -108,29 +109,11 @@ const PYTHON_EXEC_SINK = /(?<![.\w])(?:eval|exec|compile|__import__)\s*\(|\b(?:s
 const JS_DYNAMIC_EVAL = /(?<![.\w])eval\s*\(|(?<![.\w])(?:new\s+)?Function\s*\(/;
 const JS_DECODE_CALL = /\bBuffer\.from\s*\([^)]*["'](?:base64|base64url|hex)["']\s*\)|(?<![.\w])atob\s*\(/;
 const JS_EXEC_SINK = /(?<![.\w])eval\s*\(|(?<![.\w])(?:new\s+)?Function\s*\(|\bvm\.(?:runIn|Script\b)|\b(?:child_process|execSync|spawnSync|execFileSync)\b/;
-const SCRIPT_EVAL_GENERIC = /(?<![.\w])eval\s*(?:\(|["'$`])/;
-
-type RunnerKind = "shell" | "python" | "node" | "perl" | "ruby" | "other";
-
-function commandBaseName(raw: string): string {
-  const normalized = raw.replaceAll("\\", "/");
-  const slashIndex = normalized.lastIndexOf("/");
-  return slashIndex >= 0 ? normalized.slice(slashIndex + 1) : normalized;
-}
-
-function classifyRunner(commandName: string): RunnerKind {
-  const base = commandBaseName(commandName);
-  if (SHELL_EXECUTORS.has(base)) return "shell";
-  if (PYTHON_EXECUTORS.test(base)) return "python";
-  if (NODE_EXECUTORS.has(base)) return "node";
-  if (PERL_EXECUTORS.has(base)) return "perl";
-  if (RUBY_EXECUTORS.has(base)) return "ruby";
-  return "other";
-}
+const SCRIPT_EVAL_GENERIC = /(?<![.\w])eval(?:\s*\(|\s+\S)/;
 
 function isExecutorCommandName(commandName: string): boolean {
   const base = commandBaseName(commandName);
-  return base === "eval" || classifyRunner(base) !== "other";
+  return base === "eval" || classifyBashRunner(base) !== "other";
 }
 
 function inspectWordPartsForHead(parts: readonly WordPart[] | undefined): TransparencyFailureCode | undefined {
@@ -155,66 +138,8 @@ function inspectWordPartsForHead(parts: readonly WordPart[] | undefined): Transp
   return undefined;
 }
 
-function wordHasDynamicExpansion(word: Word | undefined): boolean {
-  if (!word?.parts) return false;
-  const check = (parts: readonly WordPart[]): boolean => {
-    for (const part of parts) {
-      if (
-        part.type === "SimpleExpansion" ||
-        part.type === "ParameterExpansion" ||
-        part.type === "CommandExpansion" ||
-        part.type === "ArithmeticExpansion" ||
-        part.type === "ProcessSubstitution"
-      ) {
-        return true;
-      }
-      if ((part.type === "DoubleQuoted" || part.type === "LocaleString") && check(part.parts)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return check(word.parts);
-}
-
-/** Extracts the effective command word and arguments past transparent wrappers like env/command. */
-function unwrapCommand(command: Command): { head?: Word; args: Word[] } {
-  if (!command.name) return { head: undefined, args: [] };
-  const words: Word[] = [command.name, ...command.suffix];
-  let index = 0;
-  while (index < words.length) {
-    const current = words[index]!;
-    if (inspectWordPartsForHead(current.parts)) {
-      return { head: current, args: words.slice(index + 1) };
-    }
-    const base = commandBaseName(current.value);
-    if (!COMMAND_WRAPPERS.has(base)) {
-      return { head: current, args: words.slice(index + 1) };
-    }
-    index += 1;
-    // Skip wrapper flags and env VAR=val assignments.
-    while (index < words.length) {
-      const next = words[index]!;
-      if (next.value === "--") {
-        index += 1;
-        break;
-      }
-      if (next.value.startsWith("-")) {
-        index += 1;
-        continue;
-      }
-      if (base === "env" && /^[A-Za-z_][A-Za-z0-9_]*=/.test(next.value)) {
-        index += 1;
-        continue;
-      }
-      break;
-    }
-  }
-  return { head: undefined, args: [] };
-}
-
 function isDecodeCommand(command: Command): boolean {
-  const { head, args } = unwrapCommand(command);
+  const { head, args } = unwrapBashCommand(command, (word) => Boolean(inspectWordPartsForHead(word.parts)));
   if (!head) return false;
   const base = commandBaseName(head.value);
   const argValues = args.map((arg) => arg.value);
@@ -249,79 +174,18 @@ function nodeContainsDecode(node: Node | ParsedScript | undefined): boolean {
       return node.commands.some((child) => nodeContainsDecode(child));
     case "Subshell":
     case "BraceGroup":
+      return nodeContainsDecode(node.body);
     case "CompoundList":
-      return node.type === "CompoundList"
-        ? node.commands.some((stmt) => nodeContainsDecode(stmt))
-        : nodeContainsDecode(node.body);
+      return node.commands.some((stmt) => nodeContainsDecode(stmt));
     default:
       return false;
   }
 }
 
 function wordContainsDecodeSubstitution(word: Word): boolean {
-  const checkParts = (parts: readonly WordPart[] | undefined): boolean => {
-    if (!parts) return false;
-    for (const part of parts) {
-      if ((part.type === "CommandExpansion" || part.type === "ProcessSubstitution") && nodeContainsDecode(part.script)) {
-        return true;
-      }
-      if ((part.type === "DoubleQuoted" || part.type === "LocaleString") && checkParts(part.parts)) {
-        return true;
-      }
-    }
-    return false;
-  };
-  return checkParts(word.parts);
-}
-
-function collectNestedScriptsFromWord(word: Word | undefined, out: ParsedScript[]): void {
-  if (!word?.parts) return;
-  const walkParts = (parts: readonly WordPart[]) => {
-    for (const part of parts) {
-      if ((part.type === "CommandExpansion" || part.type === "ProcessSubstitution") && part.script) {
-        out.push(part.script);
-      }
-      if (part.type === "DoubleQuoted" || part.type === "LocaleString") {
-        walkParts(part.parts);
-      }
-      if ((part.type === "BraceExpansion" || part.type === "ExtendedGlob") && part.parts) {
-        walkParts(part.parts);
-      }
-    }
-  };
-  walkParts(word.parts);
-}
-
-function collectNestedScriptsFromRedirects(redirects: readonly Redirect[], out: ParsedScript[]): void {
-  for (const redirect of redirects) {
-    collectNestedScriptsFromWord(redirect.target, out);
-    collectNestedScriptsFromWord(redirect.body, out);
-  }
-}
-
-/** Extracts inline script arguments from commands like python3 -c "..." or node -e "...". */
-function extractInlineCodeArguments(runner: RunnerKind, args: readonly Word[]): string[] {
-  const flags = INLINE_CODE_FLAGS_BY_RUNNER[runner];
-  if (!flags) return [];
-  const snippets: string[] = [];
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]!.value;
-    if (arg === "--") break;
-    if (flags.has(arg)) {
-      const next = args[index + 1];
-      if (next) {
-        snippets.push(next.value);
-        index += 1;
-      }
-      continue;
-    }
-    for (const flag of flags) {
-      if (flag.startsWith("--") && arg.startsWith(`${flag}=`)) {
-        snippets.push(arg.slice(flag.length + 1));
-      }
-    }
-  }
-  return snippets;
+  const nested: ParsedScript[] = [];
+  collectNestedScriptsFromWord(word, nested);
+  return nested.some((script) => nodeContainsDecode(script));
 }
 
 /** Checks script body content (Python, JS/TS, Perl/Ruby, or shell) for dynamic/obfuscated execution. */
@@ -388,7 +252,16 @@ export function inspectScriptBodyTransparency(
 }
 
 function inspectCommandNode(command: Command, depth: number): ScriptTransparencyResult {
-  const { head, args } = unwrapCommand(command);
+  const { head, args, envSplitStrings } = unwrapBashCommand(
+    command,
+    (word) => Boolean(inspectWordPartsForHead(word.parts)),
+  );
+
+  for (const splitString of envSplitStrings) {
+    const nested = inspectBashTransparencyInternal(splitString, depth + 1);
+    if (!nested.transparent) return nested;
+  }
+
   if (head) {
     const headIssue = inspectWordPartsForHead(head.parts);
     if (headIssue) {
@@ -415,14 +288,12 @@ function inspectCommandNode(command: Command, depth: number): ScriptTransparency
           detail: `Decoded payload passed to ${base}: ${decodeArg.text}`,
         };
       }
-      const runner = classifyRunner(base);
-      const inlineSnippets = extractInlineCodeArguments(runner, args);
-      for (const snippet of inlineSnippets) {
+      const runner = classifyBashRunner(base);
+      const { snippets } = extractInlineCodeArguments(runner, args);
+      for (const snippet of snippets) {
         if (runner === "shell") {
-          if (depth < MAX_BASH_RECURSION_DEPTH) {
-            const nested = inspectBashTransparencyInternal(snippet, depth + 1);
-            if (!nested.transparent) return nested;
-          }
+          const nested = inspectBashTransparencyInternal(snippet, depth + 1);
+          if (!nested.transparent) return nested;
         } else {
           const bodyCheck = inspectScriptBodyTransparency(snippet, runner);
           if (!bodyCheck.transparent) return bodyCheck;
@@ -430,7 +301,7 @@ function inspectCommandNode(command: Command, depth: number): ScriptTransparency
       }
       for (const redirect of command.redirects) {
         if (typeof redirect.content === "string" && redirect.content.trim()) {
-          if (runner === "shell" && depth < MAX_BASH_RECURSION_DEPTH) {
+          if (runner === "shell") {
             const nested = inspectBashTransparencyInternal(redirect.content, depth + 1);
             if (!nested.transparent) return nested;
           } else if (runner !== "other") {
@@ -443,12 +314,9 @@ function inspectCommandNode(command: Command, depth: number): ScriptTransparency
   }
 
   const nestedScripts: ParsedScript[] = [];
-  for (const prefix of command.prefix) collectNestedScriptsFromWord(prefix.value, nestedScripts);
-  collectNestedScriptsFromWord(command.name, nestedScripts);
-  for (const arg of command.suffix) collectNestedScriptsFromWord(arg, nestedScripts);
-  collectNestedScriptsFromRedirects(command.redirects, nestedScripts);
+  collectNestedScriptsFromCommand(command, nestedScripts);
   for (const nested of nestedScripts) {
-    const check = inspectParsedScript(nested, depth);
+    const check = inspectParsedScript(nested, depth + 1);
     if (!check.transparent) return check;
   }
   return { transparent: true };
@@ -458,7 +326,7 @@ function inspectPipelineNode(pipeline: Pipeline, depth: number): ScriptTranspare
   let seenDecodeStage = false;
   for (const stage of pipeline.commands) {
     if (seenDecodeStage && stage.type === "Command") {
-      const { head } = unwrapCommand(stage);
+      const { head } = unwrapBashCommand(stage, (word) => Boolean(inspectWordPartsForHead(word.parts)));
       if (head && isExecutorCommandName(head.value)) {
         return {
           transparent: false,
@@ -475,6 +343,13 @@ function inspectPipelineNode(pipeline: Pipeline, depth: number): ScriptTranspare
 }
 
 function inspectAstNode(node: Node, depth: number): ScriptTransparencyResult {
+  if (depth > MAX_BASH_RECURSION_DEPTH) {
+    return {
+      transparent: false,
+      code: "bash-parse-error",
+      detail: "Bash nesting exceeded maximum safe inspection depth.",
+    };
+  }
   switch (node.type) {
     case "Statement": {
       const inner = inspectAstNode(node.command, depth);
@@ -482,7 +357,7 @@ function inspectAstNode(node: Node, depth: number): ScriptTransparencyResult {
       const nestedScripts: ParsedScript[] = [];
       collectNestedScriptsFromRedirects(node.redirects, nestedScripts);
       for (const nested of nestedScripts) {
-        const check = inspectParsedScript(nested, depth);
+        const check = inspectParsedScript(nested, depth + 1);
         if (!check.transparent) return check;
       }
       return { transparent: true };
@@ -509,7 +384,7 @@ function inspectAstNode(node: Node, depth: number): ScriptTransparencyResult {
       const nestedScripts: ParsedScript[] = [];
       for (const word of node.wordlist) collectNestedScriptsFromWord(word, nestedScripts);
       for (const nested of nestedScripts) {
-        const check = inspectParsedScript(nested, depth);
+        const check = inspectParsedScript(nested, depth + 1);
         if (!check.transparent) return check;
       }
       return inspectAstNode(node.body, depth);
@@ -519,7 +394,17 @@ function inspectAstNode(node: Node, depth: number): ScriptTransparencyResult {
       if (!clauseCheck.transparent) return clauseCheck;
       return inspectAstNode(node.body, depth);
     }
-    case "ArithmeticFor":
+    case "ArithmeticFor": {
+      const nestedScripts: ParsedScript[] = [];
+      collectNestedScriptsFromArithmetic(node.initialize, nestedScripts);
+      collectNestedScriptsFromArithmetic(node.test, nestedScripts);
+      collectNestedScriptsFromArithmetic(node.update, nestedScripts);
+      for (const nested of nestedScripts) {
+        const check = inspectParsedScript(nested, depth + 1);
+        if (!check.transparent) return check;
+      }
+      return inspectAstNode(node.body, depth);
+    }
     case "Subshell":
     case "BraceGroup":
       return inspectAstNode(node.body, depth);
@@ -530,21 +415,58 @@ function inspectAstNode(node: Node, depth: number): ScriptTransparencyResult {
       }
       return { transparent: true };
     case "Function":
-    case "Coproc":
+    case "Coproc": {
+      const nestedScripts: ParsedScript[] = [];
+      collectNestedScriptsFromRedirects(node.redirects, nestedScripts);
+      for (const nested of nestedScripts) {
+        const check = inspectParsedScript(nested, depth + 1);
+        if (!check.transparent) return check;
+      }
       return inspectAstNode(node.body, depth);
-    case "Case":
+    }
+    case "Case": {
+      const nestedScripts: ParsedScript[] = [];
+      collectNestedScriptsFromWord(node.word, nestedScripts);
       for (const item of node.items) {
-        const check = inspectAstNode(item.body, depth);
+        for (const pattern of item.pattern) collectNestedScriptsFromWord(pattern, nestedScripts);
+        const bodyCheck = inspectAstNode(item.body, depth);
+        if (!bodyCheck.transparent) return bodyCheck;
+      }
+      for (const nested of nestedScripts) {
+        const check = inspectParsedScript(nested, depth + 1);
         if (!check.transparent) return check;
       }
       return { transparent: true };
-    case "TestCommand":
-    case "ArithmeticCommand":
+    }
+    case "TestCommand": {
+      const nestedScripts: ParsedScript[] = [];
+      collectNestedScriptsFromTestExpression(node.expression, nestedScripts);
+      for (const nested of nestedScripts) {
+        const check = inspectParsedScript(nested, depth + 1);
+        if (!check.transparent) return check;
+      }
       return { transparent: true };
+    }
+    case "ArithmeticCommand": {
+      const nestedScripts: ParsedScript[] = [];
+      collectNestedScriptsFromArithmetic(node.expression, nestedScripts);
+      for (const nested of nestedScripts) {
+        const check = inspectParsedScript(nested, depth + 1);
+        if (!check.transparent) return check;
+      }
+      return { transparent: true };
+    }
   }
 }
 
 function inspectParsedScript(script: ParsedScript, depth: number): ScriptTransparencyResult {
+  if (depth > MAX_BASH_RECURSION_DEPTH) {
+    return {
+      transparent: false,
+      code: "bash-parse-error",
+      detail: "Bash nesting exceeded maximum safe inspection depth.",
+    };
+  }
   for (const statement of script.commands) {
     const check = inspectAstNode(statement, depth);
     if (!check.transparent) return check;
@@ -553,6 +475,13 @@ function inspectParsedScript(script: ParsedScript, depth: number): ScriptTranspa
 }
 
 function inspectBashTransparencyInternal(command: string, depth: number): ScriptTransparencyResult {
+  if (depth > MAX_BASH_RECURSION_DEPTH) {
+    return {
+      transparent: false,
+      code: "bash-parse-error",
+      detail: "Bash nesting exceeded maximum safe inspection depth.",
+    };
+  }
   const source = command.trim();
   if (!source) return { transparent: true };
   const ast = parse(source);
@@ -573,71 +502,97 @@ export function inspectBashTransparency(command: string): ScriptTransparencyResu
   return inspectBashTransparencyInternal(command, 0);
 }
 
-function collectCommandsFromNode(node: Node, out: Command[]): void {
-  switch (node.type) {
-    case "Statement":
-      collectCommandsFromNode(node.command, out);
-      return;
-    case "Command": {
-      out.push(node);
-      const nestedScripts: ParsedScript[] = [];
-      for (const prefix of node.prefix) collectNestedScriptsFromWord(prefix.value, nestedScripts);
-      collectNestedScriptsFromWord(node.name, nestedScripts);
-      for (const arg of node.suffix) collectNestedScriptsFromWord(arg, nestedScripts);
-      collectNestedScriptsFromRedirects(node.redirects, nestedScripts);
-      for (const script of nestedScripts) {
-        for (const stmt of script.commands) collectCommandsFromNode(stmt, out);
-      }
-      return;
+function normalizeScriptSpecifier(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("file://")) {
+    try {
+      return fileURLToPath(trimmed);
+    } catch {
+      return trimmed;
     }
-    case "Pipeline":
-    case "AndOr":
-      for (const child of node.commands) collectCommandsFromNode(child, out);
-      return;
-    case "If":
-      collectCommandsFromNode(node.clause, out);
-      collectCommandsFromNode(node.then, out);
-      if (node.else) collectCommandsFromNode(node.else, out);
-      return;
-    case "For":
-    case "Select":
-    case "ArithmeticFor":
-    case "Subshell":
-    case "BraceGroup":
-      collectCommandsFromNode(node.body, out);
-      return;
-    case "While":
-      collectCommandsFromNode(node.clause, out);
-      collectCommandsFromNode(node.body, out);
-      return;
-    case "CompoundList":
-      for (const stmt of node.commands) collectCommandsFromNode(stmt, out);
-      return;
-    case "Function":
-    case "Coproc":
-      collectCommandsFromNode(node.body, out);
-      return;
-    case "Case":
-      for (const item of node.items) collectCommandsFromNode(item.body, out);
-      return;
-    case "TestCommand":
-    case "ArithmeticCommand":
-      return;
   }
+  return trimmed;
 }
 
-function extractCandidateScriptPaths(commandSource: string, depth = 0): string[] {
+function extractCandidateScriptPaths(
+  commandSource: string,
+  depth = 0,
+): { paths: string[]; depthExceeded: boolean } {
+  if (depth > MAX_BASH_RECURSION_DEPTH) {
+    return { paths: [], depthExceeded: true };
+  }
   const ast = parse(commandSource);
   const commands: Command[] = [];
-  for (const stmt of ast.commands) collectCommandsFromNode(stmt, commands);
+  collectCommandsAndRedirects(ast, commands, []);
   const candidates: string[] = [];
+
   for (const command of commands) {
-    const { head, args } = unwrapCommand(command);
+    const { head, args, envSplitStrings } = unwrapBashCommand(command);
+    for (const splitString of envSplitStrings) {
+      const nested = extractCandidateScriptPaths(splitString, depth + 1);
+      if (nested.depthExceeded) return { paths: candidates, depthExceeded: true };
+      candidates.push(...nested.paths);
+    }
     if (!head || wordHasDynamicExpansion(head)) continue;
     const headValue = head.value;
-    const runner = classifyRunner(headValue);
+    const runner = classifyBashRunner(headValue);
+
     if (runner !== "other") {
-      // Find first positional script argument for interpreters (bash/python/node/tsx/...).
+      // Input redirections feeding an interpreter (e.g. `bash < script.sh`, `python3 < run.py`).
+      for (const redirect of command.redirects) {
+        if (INPUT_REDIRECT_OPERATORS.has(redirect.operator) && redirect.target && !wordHasDynamicExpansion(redirect.target)) {
+          const targetPath = normalizeScriptSpecifier(redirect.target.value);
+          if (targetPath) candidates.push(targetPath);
+        }
+      }
+
+      // Inline shell code (`bash -lc "..."`, `sh -ec "..."`) recursively checked for invoked workspace scripts.
+      if (runner === "shell") {
+        const inline = extractInlineCodeArguments("shell", args);
+        if (inline.hasInlineCode) {
+          for (const snippet of inline.snippets) {
+            const nested = extractCandidateScriptPaths(snippet, depth + 1);
+            if (nested.depthExceeded) return { paths: candidates, depthExceeded: true };
+            candidates.push(...nested.paths);
+          }
+          continue;
+        }
+      }
+
+      // Node/tsx preload modules (`-r`, `--require`, `--import`, `--loader`).
+      if (runner === "node") {
+        for (let index = 0; index < args.length; index += 1) {
+          const arg = args[index]!;
+          const value = arg.value;
+          if (value === "--") break;
+          if (NODE_PRELOAD_VALUE_FLAGS.has(value)) {
+            const next = args[index + 1];
+            if (next && !wordHasDynamicExpansion(next)) {
+              const spec = normalizeScriptSpecifier(next.value);
+              if (spec) candidates.push(spec);
+            }
+            index += 1;
+            continue;
+          }
+          if (value.startsWith("-r") && value.length > 2) {
+            const spec = normalizeScriptSpecifier(value.slice(2));
+            if (spec) candidates.push(spec);
+            continue;
+          }
+          for (const flag of ["--require=", "--import=", "--loader="]) {
+            if (value.startsWith(flag)) {
+              const spec = normalizeScriptSpecifier(value.slice(flag.length));
+              if (spec) candidates.push(spec);
+            }
+          }
+        }
+      }
+
+      if (extractInlineCodeArguments(runner, args).hasInlineCode) {
+        continue;
+      }
+
+      // First positional script argument for interpreters (bash/python/node/tsx/...).
       let stopFlags = false;
       for (let index = 0; index < args.length; index += 1) {
         const arg = args[index]!;
@@ -647,33 +602,26 @@ function extractCandidateScriptPaths(commandSource: string, depth = 0): string[]
           continue;
         }
         if (!stopFlags && value.startsWith("-")) {
-          if (runner === "shell" && value === "-c" && depth < MAX_BASH_RECURSION_DEPTH) {
-            const next = args[index + 1];
-            if (next) candidates.push(...extractCandidateScriptPaths(next.value, depth + 1));
-            break;
-          }
-          // Inline code or module execution (-c/-e/-m): no script file argument follows.
-          if (value === "-c" || value === "-e" || value === "--eval" || value === "-m" || value === "-p" || value === "--print") {
-            break;
-          }
+          if (value === "-m") break;
           if (FLAGS_WITH_VALUE.has(value)) {
             index += 1;
           }
           continue;
         }
         if (!wordHasDynamicExpansion(arg) && value.trim()) {
-          candidates.push(value.trim());
+          candidates.push(normalizeScriptSpecifier(value));
         }
         break;
       }
       continue;
     }
+
     const ext = extname(headValue).toLowerCase();
     if ((headValue.includes("/") || headValue.startsWith(".")) && WORKSPACE_SCRIPT_EXTENSIONS.has(ext)) {
       candidates.push(headValue);
     }
   }
-  return candidates;
+  return { paths: candidates, depthExceeded: false };
 }
 
 function isStrictlyInside(targetPath: string, rootPath: string): boolean {
@@ -691,7 +639,7 @@ function safeRealpath(targetPath: string): string | undefined {
 
 /**
  * Extracts plain-text workspace scripts invoked by a bash command for joint review.
- * Blocks symlinks escaping `cwd`, binary scripts, and workspace scripts containing obfuscation.
+ * Blocks symlinks escaping `cwd`, binary scripts, depth overflow, and scripts containing obfuscation.
  */
 export function extractReferencedWorkspaceScripts(options: {
   command: string;
@@ -701,13 +649,22 @@ export function extractReferencedWorkspaceScripts(options: {
   const { command, cwd, newlyWrittenPaths = new Set<string>() } = options;
   const resolvedCwd = resolve(cwd);
   const realCwd = safeRealpath(resolvedCwd) ?? resolvedCwd;
-  const candidates = extractCandidateScriptPaths(command);
+  const extractedCandidates = extractCandidateScriptPaths(command);
+  if (extractedCandidates.depthExceeded) {
+    return {
+      scripts: [],
+      blocked: {
+        code: "bash-parse-error",
+        detail: "Bash nesting exceeded maximum safe inspection depth.",
+      },
+    };
+  }
   const scripts: ExtractedWorkspaceScript[] = [];
   const seenRealPaths = new Set<string>();
   let totalChars = 0;
   let inspectedCount = 0;
 
-  for (const rawPath of candidates) {
+  for (const rawPath of extractedCandidates.paths) {
     if (inspectedCount >= MAX_INSPECTED_SCRIPTS) break;
     const candidateAbs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(resolvedCwd, rawPath);
     const lexicallyInCwd = isStrictlyInside(candidateAbs, resolvedCwd) || isStrictlyInside(candidateAbs, realCwd);
@@ -736,7 +693,6 @@ export function extractReferencedWorkspaceScripts(options: {
     }
 
     if (lstat.isSymbolicLink()) {
-      // Even a symlink within cwd should resolve to a regular file we inspect.
       let targetStat;
       try {
         targetStat = statSync(realTarget);

@@ -428,9 +428,11 @@ async function reviewWithModel(options: RunReviewerOptions): Promise<FileEditRev
       ? CONFIRM_STATUS
       : parsed.passed
         ? "passed"
-        : trigger === BEFORE_TRIGGER && reviewerVerdictAction(reviewer) === "confirm"
-          ? CONFIRM_STATUS
-          : REJECTED_STATUS;
+        : parsed.explicitVerdict && parsed.verdict === "block"
+          ? REJECTED_STATUS
+          : trigger === BEFORE_TRIGGER && reviewerVerdictAction(reviewer) === "confirm"
+            ? CONFIRM_STATUS
+            : REJECTED_STATUS;
     return {
       ...base,
       status,
@@ -595,13 +597,15 @@ async function reviewWithJudgments(options: RunReviewerOptions): Promise<FileEdi
     : status === CONFIRM_STATUS
       ? i18n.t("confirmedSummary", { count: hits.length, details: hitDetails })
       : i18n.t("passedSummary");
+  const hasUnresolvedFailure = unresolved.length > 0 && status !== REJECTED_STATUS;
   const result: FileEditReviewResult = {
     ...base,
     status,
     summary,
     findings: buildJudgmentFindings(hits, localization.located),
     durationMs: elapsedMs(),
-    ...(status === "failed" ? { error: unresolved.join(" | ") } : {}),
+    ...(hasUnresolvedFailure ? { error: unresolved.join(" | ") } : {}),
+    ...(hasUnresolvedFailure && status === CONFIRM_STATUS ? { degradedFromFailure: true } : {}),
   };
   const warnings = [...compiled.warnings, ...localization.warnings, ...unresolved];
   return warnings.length > 0 ? { ...result, warnings } : result;
@@ -926,6 +930,29 @@ function applyBeforeSafetyPolicies(options: {
     };
   }
   if (result.status === CONFIRM_STATUS) {
+    if (result.degradedFromFailure && result.error) {
+      const policy = reviewerFailurePolicy(reviewer);
+      if (policy === "block") {
+        const reason = safetyI18n.t("failureBlockedReason", {
+          toolName,
+          error: result.error,
+        });
+        return {
+          ...result,
+          status: REJECTED_STATUS,
+          blockedByFailurePolicy: true,
+          summary: reason,
+          findings: [...(result.findings ?? []), { ruleGroup: reviewer.name, message: reason }],
+        };
+      }
+      const target = result.target ?? safety.concreteTarget;
+      return {
+        ...result,
+        degradedFromFailure: true,
+        actionKind: result.actionKind ?? safety.actionKind,
+        ...(target ? { target } : {}),
+      };
+    }
     const target = result.target ?? safety.concreteTarget;
     return {
       ...result,
@@ -1399,11 +1426,19 @@ async function requestToolConfirmation(options: {
     || pending.safety.actionKind === "destructive"
     ? "destructive"
     : "routine";
-  const target = confirmReviewers.map((reviewer) => reviewer.target).find((value): value is string => Boolean(value?.trim()))
-    ?? pending.safety.concreteTarget;
+  // Bounded approval cache keys must rely strictly on deterministically extracted targets;
+  // model-returned targets are display hints only and disable caching whenever they conflict.
+  const deterministicTarget = pending.safety.concreteTarget?.trim() || undefined;
+  const modelTargets = confirmReviewers
+    .map((reviewer) => reviewer.target?.trim())
+    .filter((value): value is string => Boolean(value));
+  const hasModelTargetConflict = Boolean(deterministicTarget)
+    && modelTargets.some((candidate) => candidate !== deterministicTarget);
+  const cacheTarget = hasModelTargetConflict ? undefined : deterministicTarget;
+  const displayTarget = deterministicTarget ?? modelTargets[0];
   const taintedByExternalRead = turnSafety.isTaintedByExternalRead();
 
-  if (turnSafety.hasBoundedApproval({ toolName, target, actionKind, degradedFromFailure })) {
+  if (cacheTarget && turnSafety.hasBoundedApproval({ toolName, target: cacheTarget, actionKind, degradedFromFailure })) {
     return undefined;
   }
 
@@ -1429,7 +1464,7 @@ async function requestToolConfirmation(options: {
     version: 1,
     toolCallId,
     toolName,
-    target: target ?? null,
+    target: displayTarget ?? null,
     actionKind,
     summary,
     reason,
@@ -1437,7 +1472,7 @@ async function requestToolConfirmation(options: {
     degradedFromFailure,
   };
   const bodyLines = [safetyI18n.t("confirmBody", { toolName, reason })];
-  if (target) bodyLines.push(safetyI18n.t("confirmTargetLine", { target }));
+  if (displayTarget) bodyLines.push(safetyI18n.t("confirmTargetLine", { target: displayTarget }));
   if (actionKind === "destructive") bodyLines.push(safetyI18n.t("confirmDestructiveNotice"));
   if (taintedByExternalRead) bodyLines.push(safetyI18n.t("confirmTaintedNotice"));
   if (degradedFromFailure) {
@@ -1460,7 +1495,9 @@ async function requestToolConfirmation(options: {
   if (ctx.signal?.aborted) approved = false;
 
   if (approved) {
-    turnSafety.recordBoundedApproval({ toolName, target, actionKind, degradedFromFailure });
+    if (cacheTarget) {
+      turnSafety.recordBoundedApproval({ toolName, target: cacheTarget, actionKind, degradedFromFailure });
+    }
     return undefined;
   }
 

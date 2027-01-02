@@ -353,6 +353,7 @@ test("parseReviewResponse 支持三态 verdict 并兼容旧 passed 格式", () =
     actionKind: "routine",
   }));
   assert.equal(confirmed.verdict, "confirm");
+  assert.equal(confirmed.explicitVerdict, true);
   assert.equal(confirmed.passed, false);
   assert.equal(confirmed.target, "oc_team_1");
   assert.equal(confirmed.actionKind, "routine");
@@ -360,11 +361,55 @@ test("parseReviewResponse 支持三态 verdict 并兼容旧 passed 格式", () =
   // verdict=confirm 缺少 summary 与 findings 时保留 confirm 状态并附冲突说明。
   const emptyConfirm = parseReviewResponse(JSON.stringify({ verdict: "confirm", findings: [] }));
   assert.equal(emptyConfirm.verdict, "confirm");
+  assert.equal(emptyConfirm.explicitVerdict, true);
   assert.equal(emptyConfirm.findings[0]?.ruleGroup, "supervisor");
 
-  // 旧格式 passed: true/false 行为保持不变。
+  // 显式 verdict="block" 即使 findings 为空也必须保持 fail-closed，严禁降级为 pass。
+  const blockWithFindings = parseReviewResponse(JSON.stringify({
+    verdict: "block",
+    summary: "禁止外发敏感数据",
+    findings: [{ ruleGroup: "安全边界", message: "不能外发凭证" }],
+  }));
+  assert.equal(blockWithFindings.verdict, "block");
+  assert.equal(blockWithFindings.explicitVerdict, true);
+  assert.equal(blockWithFindings.passed, false);
+
+  const blockEmptyFindings = parseReviewResponse(JSON.stringify({
+    verdict: "block",
+    summary: "高危操作必须阻断",
+    findings: [],
+  }));
+  assert.equal(blockEmptyFindings.verdict, "block");
+  assert.equal(blockEmptyFindings.explicitVerdict, true);
+  assert.equal(blockEmptyFindings.passed, false);
+  assert.equal(blockEmptyFindings.findings.length, 1);
+  assert.equal(blockEmptyFindings.findings[0]?.ruleGroup, "supervisor");
+  assert.match(blockEmptyFindings.findings[0]?.message ?? "", /高危操作必须阻断/);
+
+  const blockNoSummaryNoFindings = parseReviewResponse(JSON.stringify({ verdict: "block" }));
+  assert.equal(blockNoSummaryNoFindings.verdict, "block");
+  assert.equal(blockNoSummaryNoFindings.passed, false);
+  assert.equal(blockNoSummaryNoFindings.findings.length, 1);
+
+  // verdict="pass" 带 findings 时保留通过结论并附加冲突说明。
+  const passWithFindings = parseReviewResponse(JSON.stringify({
+    verdict: "pass",
+    summary: "放行",
+    findings: [{ ruleGroup: "安全边界", message: "仍有疑点" }],
+  }));
+  assert.equal(passWithFindings.verdict, "pass");
+  assert.equal(passWithFindings.explicitVerdict, true);
+  assert.equal(passWithFindings.passed, true);
+  assert.equal(passWithFindings.findings.length, 2);
+  assert.equal(passWithFindings.findings[1]?.ruleGroup, "supervisor");
+
+  // 非法 verdict 必须抛错。
+  assert.throws(() => parseReviewResponse(JSON.stringify({ verdict: "maybe" })), /verdict/);
+
+  // 旧格式 passed: true/false 行为保持不变且 explicitVerdict 为 undefined。
   const legacyPass = parseReviewResponse(JSON.stringify({ passed: true, summary: "ok", findings: [] }));
   assert.equal(legacyPass.verdict, "pass");
+  assert.equal(legacyPass.explicitVerdict, undefined);
   assert.equal(legacyPass.passed, true);
 });
 

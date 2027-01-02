@@ -84,7 +84,7 @@ function appendSection(
 }
 
 function statusView(status: string, blockedByFailurePolicy?: boolean): { label: string; tone: AuditTone } {
-  if (status === "failed" && blockedByFailurePolicy) {
+  if (blockedByFailurePolicy && (status === "failed" || status === "rejected")) {
     return { label: i18n.t("failedBlocked"), tone: "error" };
   }
   const statuses: Record<string, { label: string; tone: AuditTone }> = {
@@ -99,14 +99,13 @@ function statusView(status: string, blockedByFailurePolicy?: boolean): { label: 
 }
 
 function reviewerStatus(status: string | undefined, blockedByFailurePolicy?: boolean): { label: string; tone: AuditTone } {
+  if (blockedByFailurePolicy && (status === "failed" || status === "rejected")) {
+    return { label: i18n.t("reviewerFailedBlocked"), tone: "error" };
+  }
   if (status === "passed") return { label: i18n.t("reviewerPassed"), tone: "success" };
   if (status === "confirm") return { label: i18n.t("reviewerConfirm"), tone: "accent" };
   if (status === "rejected") return { label: i18n.t("reviewerRejected"), tone: "error" };
-  if (status === "failed") {
-    return blockedByFailurePolicy
-      ? { label: i18n.t("reviewerFailedBlocked"), tone: "error" }
-      : { label: i18n.t("reviewerFailed"), tone: "warning" };
-  }
+  if (status === "failed") return { label: i18n.t("reviewerFailed"), tone: "warning" };
   return { label: i18n.t("reviewerSkipped"), tone: "dim" };
 }
 

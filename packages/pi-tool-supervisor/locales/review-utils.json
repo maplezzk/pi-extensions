@@ -151,6 +151,10 @@
     "zh-CN": "审查模型返回 verdict=confirm，但未提供摘要或具体原因；出于安全仍保持待确认状态。",
     "en-US": "The reviewer returned verdict=confirm without a summary or finding; keeping confirmation required for safety."
   },
+  "verdictConflictBlockEmpty": {
+    "zh-CN": "审查模型返回 verdict=block，但未列出具体 finding；出于安全已保持拦截。",
+    "en-US": "The reviewer returned verdict=block without listing findings; keeping the action blocked for safety."
+  },
   "confirmedDefaultSummary": {
     "zh-CN": "需要当前发起人确认后才可执行。",
     "en-US": "Requester confirmation is required before executing this action."

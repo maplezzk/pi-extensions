@@ -332,8 +332,8 @@ stateDiagram-v2
 
 ## Execution Summary
 
-- Verification: passed (`npm --workspace packages/pi-tool-supervisor run check` 187/187 pass; `npm run check` 19 workspaces + all 6 static/release gates exit 0 under clean CI env; note: in shells carrying live personal provider API keys like `GEMINI_API_KEY`/`DEEPSEEK_API_KEY`, untouched `pi-models-discovery` tests intercept extra built-in provider refreshes unless run under clean CI env)
-- Review: pending
+- Verification: passed (`npm --workspace packages/pi-tool-supervisor run check` 193/193 pass; `npm run check` 19 workspaces + all 6 static/release gates exit 0 under clean CI env; note: in shells carrying live personal provider API keys like `GEMINI_API_KEY`/`DEEPSEEK_API_KEY`, untouched `pi-models-discovery` tests intercept extra built-in provider refreshes unless run under clean CI env)
+- Review: fixed (12/12 must_fix closed in local follow-up commit; no re-review required)
 - E2E: not_applicable
 - Delivery: committed locally on `feat/atlas-tool-supervisor` (not pushed)
 

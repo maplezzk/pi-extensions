@@ -202,6 +202,8 @@ export interface FileEditReviewFinding {
 export interface ParsedFileEditReviewResult {
   passed: boolean;
   verdict: ReviewVerdict;
+  /** True only when the model explicitly returned a three-state `verdict` field. */
+  explicitVerdict?: boolean;
   summary: string;
   findings: FileEditReviewFinding[];
   target?: string;
@@ -1098,6 +1100,7 @@ export function parseReviewResponse(text: string): ParsedFileEditReviewResult {
       return {
         passed: false,
         verdict: "confirm",
+        explicitVerdict: true,
         summary: rawSummary ?? i18n.t("confirmedDefaultSummary"),
         findings: hasReason
           ? findings
@@ -1110,19 +1113,24 @@ export function parseReviewResponse(text: string): ParsedFileEditReviewResult {
       return {
         passed: true,
         verdict: "pass",
+        explicitVerdict: true,
         summary: rawSummary ?? i18n.t("passed"),
         findings: findings.length > 0 ? [...findings, buildVerdictConflictFinding(true)] : findings,
         ...(target ? { target } : {}),
         ...(actionKind ? { actionKind } : {}),
       };
     }
-    // rawVerdict === "block": requires at least one finding, matching passed=false self-consistency.
-    const blocked = findings.length > 0;
+    // Explicit three-state verdict="block" always stays fail-closed even if findings is empty.
+    const blockSummary = rawSummary ?? i18n.t("rejected");
+    const blockFindings = findings.length > 0
+      ? findings
+      : [{ ruleGroup: SUPERVISOR_RULE_GROUP, message: rawSummary ?? i18n.t("verdictConflictBlockEmpty") }];
     return {
-      passed: !blocked,
-      verdict: blocked ? "block" : "pass",
-      summary: rawSummary ?? i18n.t("rejected"),
-      findings: blocked ? findings : [...findings, buildVerdictConflictFinding(false)],
+      passed: false,
+      verdict: "block",
+      explicitVerdict: true,
+      summary: blockSummary,
+      findings: blockFindings,
       ...(target ? { target } : {}),
       ...(actionKind ? { actionKind } : {}),
     };

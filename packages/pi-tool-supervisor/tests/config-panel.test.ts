@@ -34,7 +34,8 @@ import {
 } from "../src/review-utils.ts";
 import { createTranslator, loadCatalog } from "pi-extensions-i18n";
 
-// 面板文案在测试里要能取到，指向临时 agent 目录以免读用户真实配置。
+// 面板文案在测试里要能取到，指向临时 agent 目录并隔离托管配置目录环境变量，以免读用户真实配置。
+delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
 process.env.PI_CODING_AGENT_DIR = await mkdtemp(join(tmpdir(), "pi-tool-supervisor-panel-"));
 const i18n = createTranslator(loadCatalog(new URL("../locales/index.json", import.meta.url)));
 
