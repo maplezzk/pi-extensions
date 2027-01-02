@@ -59,6 +59,20 @@
         "write"
       ],
       "trigger": "after"
+    },
+    {
+      "name": "tool-safety-gate",
+      "model": "provider/model",
+      "rulesFiles": [
+        "./rules/tool-safety.md"
+      ],
+      "tools": [
+        "*"
+      ],
+      "trigger": "before",
+      "verdictAction": "confirm",
+      "failurePolicy": "confirm",
+      "enforceTaintConfirm": true
     }
   ],
   "cloudflare": {

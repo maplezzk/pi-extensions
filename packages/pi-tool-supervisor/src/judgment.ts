@@ -16,6 +16,7 @@ import {
   DEFAULT_RULE_THRESHOLD,
   type FileEditReviewFinding,
   type FileEditReviewRule,
+  type VerdictAction,
 } from "./review-utils.ts";
 
 const i18n = createTranslator(loadCatalog(new URL("../locales/judgment.json", import.meta.url)));
@@ -45,6 +46,8 @@ export interface RuleJudgment {
   threshold: number;
   /** 条款正文；既当判据也当修复提示。 */
   criterion: string;
+  /** 可选命中处置动作：条款 `[confirm]`/`[block]` 覆盖 reviewer 默认 `verdictAction`。 */
+  action?: VerdictAction;
 }
 
 export interface JudgmentCompileError {
@@ -72,6 +75,14 @@ export interface JudgmentState {
   file?: string;
   current_file?: string;
   current_file_truncated?: boolean;
+  user_request?: string;
+  tainted_by_external_read?: boolean;
+  referenced_scripts?: Array<{
+    path: string;
+    newly_written_in_turn: boolean;
+    truncated: boolean;
+    content: string;
+  }>;
 }
 
 export interface LocatedLine {
@@ -140,12 +151,14 @@ export function compileJudgments(rules: FileEditReviewRule[]): JudgmentCompileRe
         warnings.push(i18n.t("duplicateJudgmentId", { id: baseId, resolved: id, file: rule.absolutePath }));
       }
       usedIds.add(id);
+      const effectiveAction = clause.action ?? rule.reviewer.verdictAction;
       judgments.push({
         id,
         ruleName: clause.group,
         rulesFile: rule.absolutePath,
         threshold: rule.metadata.threshold ?? DEFAULT_RULE_THRESHOLD,
         criterion: clause.text,
+        ...(effectiveAction === undefined ? {} : { action: effectiveAction }),
       });
     }
   }
@@ -184,6 +197,23 @@ export function readJudgmentVerdicts(
     verdicts.push({ judgment, noul, hit: noul >= judgment.threshold });
   }
   return { verdicts, unanswered };
+}
+
+/**
+ * 汇总判断引擎结果状态：
+ * 任一命中条款有效动作为 block（默认）则 rejected；
+ * 全部命中条款有效动作均为 confirm 则 confirm；
+ * 无命中但存在未作答或无法解析规则时为 failed；否则 passed。
+ */
+export function summarizeJudgmentOutcome(
+  hits: readonly JudgmentVerdict[],
+  unresolved: readonly string[],
+): "passed" | "confirm" | "rejected" | "failed" {
+  if (hits.length > 0) {
+    const hasBlockHit = hits.some((verdict) => (verdict.judgment.action ?? "block") !== "confirm");
+    return hasBlockHit ? "rejected" : "confirm";
+  }
+  return unresolved.length > 0 ? "failed" : "passed";
 }
 
 /**

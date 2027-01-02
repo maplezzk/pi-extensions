@@ -3,6 +3,10 @@
     "zh-CN": "✓ 已通过",
     "en-US": "✓ Passed"
   },
+  "confirm": {
+    "zh-CN": "✓ 已确认",
+    "en-US": "✓ Confirmed"
+  },
   "rejected": {
     "zh-CN": "✕ 未通过",
     "en-US": "✕ Rejected"
@@ -10,6 +14,10 @@
   "failed": {
     "zh-CN": "! 审查失败·已放行",
     "en-US": "! Review failed · allowed"
+  },
+  "failedBlocked": {
+    "zh-CN": "! 审查失败·已拦截",
+    "en-US": "! Review failed · blocked"
   },
   "skipped": {
     "zh-CN": "– 已跳过",
@@ -31,6 +39,10 @@
     "zh-CN": "✓ 已通过",
     "en-US": "✓ Passed"
   },
+  "reviewerConfirm": {
+    "zh-CN": "✓ 已确认",
+    "en-US": "✓ Confirmed"
+  },
   "reviewerRejected": {
     "zh-CN": "✕ 未通过",
     "en-US": "✕ Rejected"
@@ -38,6 +50,10 @@
   "reviewerFailed": {
     "zh-CN": "! 失败·已放行",
     "en-US": "! Failed · allowed"
+  },
+  "reviewerFailedBlocked": {
+    "zh-CN": "! 失败·已拦截",
+    "en-US": "! Failed · blocked"
   },
   "reviewerSkipped": {
     "zh-CN": "– 已跳过",

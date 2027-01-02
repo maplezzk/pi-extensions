@@ -18,6 +18,7 @@ function getAudit(result: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
+/** Rejected and failed audits replace raw diagnostic output; passed and confirmed audits append a tail card. */
 const DIAGNOSTIC_AUDIT_STATUSES = new Set(["rejected", "failed"]);
 
 /** Returns whether the audit should replace raw diagnostic tool output in the TUI. */

@@ -21,6 +21,10 @@ const DEFAULT_REVIEW_TOOLS = ["edit", "write"];
 const ALL_TOOLS = "*";
 const REVIEW_TRIGGERS = ["before", "after"] as const;
 const DEFAULT_REVIEW_TRIGGER: ReviewTrigger = "after";
+export const VERDICT_ACTIONS = ["block", "confirm"] as const;
+const DEFAULT_VERDICT_ACTION: VerdictAction = "block";
+export const FAILURE_POLICIES = ["fail-open", "confirm", "block"] as const;
+const DEFAULT_FAILURE_POLICY: FailurePolicy = "fail-open";
 export const REVIEW_BACKENDS = ["model", "typesafe", "cloudflare", "openai-decisions"] as const;
 /** 未配置 backend 时按对话模型审查，保持旧行为。 */
 const DEFAULT_REVIEW_BACKEND: ReviewBackend = "model";
@@ -40,13 +44,18 @@ const CLAUSE_LINE = /^(\d+)\.\s+(\S.*)$/;
 const CLAUSE_TITLE = /\*\*(.+?)\*\*/;
 /** 条款开头可能残留的历史级别标注（`[error]` / `[warning]`）；没有分级概念，一律从判据里剔掉。 */
 const CLAUSE_SEVERITY_MARK = /^\[(?:error|warning|info)\]\s*/i;
+/** 条款开头可选的执行前动作标记（`[confirm]` / `[block]`）。 */
+const CLAUSE_ACTION_MARK = /^\[(confirm|block)\]\s*/i;
 /**
  * 元指令段落：讲的是「怎么报告」，不是「什么代码算违规」。
  * 这些段落里的编号条款不参与判断，否则 `ruleGroup 只能填…` 这类报告要求会被当成代码规则。
  */
 const META_SECTION_PREFIX = "归属";
 
-export type ReviewStatus = "passed" | "rejected" | "failed" | "skipped";
+export type ReviewStatus = "passed" | "confirm" | "rejected" | "failed" | "skipped";
+export type ReviewVerdict = "pass" | "confirm" | "block";
+export type VerdictAction = (typeof VERDICT_ACTIONS)[number];
+export type FailurePolicy = (typeof FAILURE_POLICIES)[number];
 export type ReviewTrigger = (typeof REVIEW_TRIGGERS)[number];
 /** 审查引擎：`model` 用 Pi 对话模型，`typesafe` / `cloudflare` 用 typed questions 判断。 */
 export type ReviewBackend = (typeof REVIEW_BACKENDS)[number];
@@ -78,6 +87,12 @@ export interface FileEditReviewReviewerConfig {
   trigger?: ReviewTrigger;
   /** Optional local module that decides whether this reviewer applies. */
   condition?: string;
+  /** `before` 审查命中时的默认动作：省略时按 `block` 处理。 */
+  verdictAction?: VerdictAction;
+  /** `before` 审查异常或超时时的兜底策略：省略时按 `fail-open` 处理。 */
+  failurePolicy?: FailurePolicy;
+  /** 开启后，当轮读取过外部不可信内容时，外部写/外发动作即使模型通过也升级为本人确认。 */
+  enforceTaintConfirm?: boolean;
 }
 
 export interface FileEditReviewRuleMetadata {
@@ -102,8 +117,10 @@ export interface FileEditReviewRuleClause {
   id: string;
   /** 审计和 finding 里显示的规则名，如「必须遵守 1 禁止魔法值」。 */
   group: string;
-  /** 条款正文去掉历史级别标注后的文本；既当判据也当修复提示。 */
+  /** 条款正文去掉历史级别与动作标注后的文本；既当判据也当修复提示。 */
   text: string;
+  /** 可选条款级动作覆盖（`[confirm]` / `[block]`）。 */
+  action?: VerdictAction;
 }
 
 interface ParsedRuleFile {
@@ -117,6 +134,7 @@ interface ParsedRuleFile {
 interface ClauseDraft {
   number: number;
   section?: string;
+  action?: VerdictAction;
   lines: string[];
 }
 
@@ -168,6 +186,13 @@ export interface CurrentFileContext {
   truncated: boolean;
 }
 
+export interface PromptReferencedScript {
+  relativePath: string;
+  content: string;
+  truncated: boolean;
+  newlyWrittenInTurn: boolean;
+}
+
 export interface FileEditReviewFinding {
   message: string;
   line?: number;
@@ -176,8 +201,13 @@ export interface FileEditReviewFinding {
 
 export interface ParsedFileEditReviewResult {
   passed: boolean;
+  verdict: ReviewVerdict;
+  /** True only when the model explicitly returned a three-state `verdict` field. */
+  explicitVerdict?: boolean;
   summary: string;
   findings: FileEditReviewFinding[];
+  target?: string;
+  actionKind?: "routine" | "destructive";
 }
 
 export interface FileEditReviewResult {
@@ -192,16 +222,25 @@ export interface FileEditReviewResult {
   error?: string;
   /** 该 reviewer 自己产生的警告（例如规则缺判据、行定位被跳过）。 */
   warnings?: string[];
+  /** 可选操作目标，供有界免连环弹与确认卡展示。 */
+  target?: string;
+  /** 可选动作性质：常规增改或删除/高危。 */
+  actionKind?: "routine" | "destructive";
+  /** 该确认是否因审查服务异常/超时降级触发（不可写入免弹缓存）。 */
+  degradedFromFailure?: boolean;
+  /** 该失败结果是否已按 failurePolicy 阻断执行。 */
+  blockedByFailurePolicy?: boolean;
 }
 
 export interface FileEditReviewAudit {
-  status: "disabled" | "passed" | "rejected" | "failed" | "skipped";
+  status: "disabled" | "passed" | "confirm" | "rejected" | "failed" | "skipped";
   filePath?: string;
   toolName: string;
   trigger?: ReviewTrigger;
   reviewers: FileEditReviewResult[];
   durationMs: number;
   warnings: string[];
+  blockedByFailurePolicy?: boolean;
 }
 
 export function resolvePiAgentDir(
@@ -220,6 +259,7 @@ export function resolvePiAgentDir(
 export function getPiSupervisorConfigPath(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
+  if (env.BRIDGE_PI_EXTENSION_CONFIG_DIR) return join(env.BRIDGE_PI_EXTENSION_CONFIG_DIR, "pi-tool-supervisor", "config.json");
   return join(resolvePiAgentDir(env), "extensions", CONFIG_DIRECTORY, CONFIG_FILE_NAME);
 }
 
@@ -359,6 +399,30 @@ function normalizeReviewer(value: unknown, index: number, warnings: string[] = [
     warnings.push(i18n.t("invalidTriggerConfig", { index }));
     return undefined;
   }
+  let verdictAction: VerdictAction | undefined;
+  if (source.verdictAction !== undefined) {
+    if (!VERDICT_ACTIONS.includes(source.verdictAction as VerdictAction)) {
+      warnings.push(i18n.t("invalidVerdictActionConfig", { index }));
+      return undefined;
+    }
+    verdictAction = source.verdictAction as VerdictAction;
+  }
+  let failurePolicy: FailurePolicy | undefined;
+  if (source.failurePolicy !== undefined) {
+    if (!FAILURE_POLICIES.includes(source.failurePolicy as FailurePolicy)) {
+      warnings.push(i18n.t("invalidFailurePolicyConfig", { index }));
+      return undefined;
+    }
+    failurePolicy = source.failurePolicy as FailurePolicy;
+  }
+  let enforceTaintConfirm: boolean | undefined;
+  if (source.enforceTaintConfirm !== undefined) {
+    if (typeof source.enforceTaintConfirm !== "boolean") {
+      warnings.push(i18n.t("invalidEnforceTaintConfirmConfig", { index }));
+      return undefined;
+    }
+    enforceTaintConfirm = source.enforceTaintConfirm;
+  }
   return {
     name: stringValue(source.name) ?? `reviewer-${index + 1}`,
     // 只在判断引擎时写入 backend，避免把旧配置改写为带显式 model backend。
@@ -371,6 +435,9 @@ function normalizeReviewer(value: unknown, index: number, warnings: string[] = [
     tools: normalizedTools,
     trigger: trigger as ReviewTrigger,
     ...(condition ? { condition } : {}),
+    ...(verdictAction === undefined ? {} : { verdictAction }),
+    ...(failurePolicy === undefined ? {} : { failurePolicy }),
+    ...(enforceTaintConfirm === undefined ? {} : { enforceTaintConfirm }),
   };
 }
 
@@ -513,10 +580,12 @@ function parseRuleClauses(content: string): FileEditReviewRuleClause[] {
     }
     const clause = line.match(CLAUSE_LINE);
     if (clause) {
+      const parsedPrefix = parseClausePrefix((clause[2] ?? "").trim());
       current = {
         number: Number(clause[1]),
         ...(section === undefined ? {} : { section }),
-        lines: [stripSeverityMark((clause[2] ?? "").trim())],
+        ...(parsedPrefix.action === undefined ? {} : { action: parsedPrefix.action }),
+        lines: [parsedPrefix.text],
       };
       drafts.push(current);
       continue;
@@ -533,13 +602,30 @@ function parseRuleClauses(content: string): FileEditReviewRuleClause[] {
       id: `rule_${draft.number}`,
       group: clauseLabel(draft, draft.section),
       text: draft.lines.map((line) => line.trim()).filter(Boolean).join(" ").trim(),
+      ...(draft.action === undefined ? {} : { action: draft.action }),
     }))
     .filter((clause) => clause.text !== "");
 }
 
-/** 剔掉条款开头的 `[error]` / `[warning]` 标注；没有分级，标注留在判据里会和行为矛盾。 */
-function stripSeverityMark(value: string): string {
-  return value.replace(CLAUSE_SEVERITY_MARK, "");
+/** 提取条款开头的 `[confirm]`/`[block]` 动作标注，并剔掉历史 `[error]`/`[warning]`/`[info]` 标注。 */
+function parseClausePrefix(value: string): { action?: VerdictAction; text: string } {
+  let remaining = value;
+  let action: VerdictAction | undefined;
+  while (true) {
+    const actionMatch = remaining.match(CLAUSE_ACTION_MARK);
+    if (actionMatch) {
+      action = actionMatch[1]!.toLowerCase() as VerdictAction;
+      remaining = remaining.slice(actionMatch[0].length);
+      continue;
+    }
+    const severityMatch = remaining.match(CLAUSE_SEVERITY_MARK);
+    if (severityMatch) {
+      remaining = remaining.slice(severityMatch[0].length);
+      continue;
+    }
+    break;
+  }
+  return { ...(action === undefined ? {} : { action }), text: remaining };
 }
 
 function parseRuleFile(rawContent: string): ParsedRuleFile {
@@ -676,6 +762,21 @@ export function reviewerMatchesTool(reviewer: FileEditReviewReviewerConfig, tool
 /** Returns the normalized trigger, including the legacy after default. */
 export function reviewerTrigger(reviewer: FileEditReviewReviewerConfig): ReviewTrigger {
   return reviewer.trigger ?? DEFAULT_REVIEW_TRIGGER;
+}
+
+/** Returns the normalized verdict action, defaulting to block for backward compatibility. */
+export function reviewerVerdictAction(reviewer: FileEditReviewReviewerConfig): VerdictAction {
+  return reviewer.verdictAction ?? DEFAULT_VERDICT_ACTION;
+}
+
+/** Returns the normalized failure policy, defaulting to fail-open for backward compatibility. */
+export function reviewerFailurePolicy(reviewer: FileEditReviewReviewerConfig): FailurePolicy {
+  return reviewer.failurePolicy ?? DEFAULT_FAILURE_POLICY;
+}
+
+/** Returns whether external reads in the turn force confirmation on outbound writes. */
+export function reviewerEnforceTaintConfirm(reviewer: FileEditReviewReviewerConfig): boolean {
+  return reviewer.enforceTaintConfirm === true;
 }
 
 export function resolveRulesFilePath(rulesFile: string, cwd: string): string {
@@ -850,6 +951,10 @@ export function buildMergedReviewPrompt(options: {
   currentFileContext?: CurrentFileContext;
   rules: FileEditReviewRule[];
   trigger?: ReviewTrigger;
+  userRequest?: string;
+  taintedByExternalRead?: boolean;
+  referencedScripts?: readonly PromptReferencedScript[];
+  allowConfirmVerdict?: boolean;
 }): string;
 export function buildMergedReviewPrompt(options: {
   toolName: string;
@@ -858,8 +963,23 @@ export function buildMergedReviewPrompt(options: {
   currentFileContext?: CurrentFileContext;
   rules: FileEditReviewRule[];
   trigger?: ReviewTrigger;
+  userRequest?: string;
+  taintedByExternalRead?: boolean;
+  referencedScripts?: readonly PromptReferencedScript[];
+  allowConfirmVerdict?: boolean;
 }): string {
-  const { toolName, filePath, diff, currentFileContext, rules, trigger = DEFAULT_REVIEW_TRIGGER } = options;
+  const {
+    toolName,
+    filePath,
+    diff,
+    currentFileContext,
+    rules,
+    trigger = DEFAULT_REVIEW_TRIGGER,
+    userRequest,
+    taintedByExternalRead,
+    referencedScripts,
+    allowConfirmVerdict,
+  } = options;
   const ruleBlocks = rules.flatMap((rule) => [
     `<rules name="${rule.reviewer.name}">`,
     rule.content,
@@ -873,6 +993,7 @@ export function buildMergedReviewPrompt(options: {
     i18n.t("jsonOnly"),
     i18n.t("jsonFormat"),
     i18n.t("passedRule"),
+    ...(allowConfirmVerdict ? [i18n.t("confirmVerdictPromptGuidance")] : []),
     "",
     i18n.t("tool", { value: toolName }),
     ...(filePath ? [i18n.t("file", { value: filePath })] : []),
@@ -880,9 +1001,32 @@ export function buildMergedReviewPrompt(options: {
     i18n.t("rules", { value: rules.map((rule) => rule.reviewer.rulesFile).join(", ") }),
     "",
     ...ruleBlocks,
+    ...(userRequest ? [
+      i18n.t("userRequestGuidance"),
+      "<user-request>",
+      userRequest,
+      "</user-request>",
+      "",
+    ] : []),
+    ...(taintedByExternalRead !== undefined ? [
+      i18n.t("turnSafetyGuidance"),
+      `<turn-safety tainted_by_external_read="${String(taintedByExternalRead)}" />`,
+      "",
+    ] : []),
     "<diff>",
     diff,
     "</diff>",
+    ...(referencedScripts && referencedScripts.length > 0 ? [
+      "",
+      i18n.t("referencedScriptsGuidance"),
+      "<referenced-scripts>",
+      ...referencedScripts.flatMap((script) => [
+        `<script path="${script.relativePath}" newly_written_in_turn="${String(script.newlyWrittenInTurn)}" truncated="${String(script.truncated)}">`,
+        script.content,
+        "</script>",
+      ]),
+      "</referenced-scripts>",
+    ] : []),
     ...(currentFileContext ? [
       "",
       i18n.t("currentFileGuidance"),
@@ -937,11 +1081,63 @@ export function parseReviewResponse(text: string): ParsedFileEditReviewResult {
     throw new Error(i18n.t("jsonNotObject"));
   }
   const source = parsed as Record<string, unknown>;
-  if (typeof source.passed !== "boolean") throw new Error(i18n.t("missingPassed"));
-  const summary = stringValue(source.summary) ?? (source.passed ? i18n.t("passed") : i18n.t("rejected"));
+  const target = stringValue(source.target);
+  const actionKind = source.actionKind === "routine" || source.actionKind === "destructive"
+    ? source.actionKind
+    : undefined;
   const findings = Array.isArray(source.findings)
     ? source.findings.map(normalizeFinding).filter((finding): finding is FileEditReviewFinding => Boolean(finding))
     : [];
+
+  if (source.verdict !== undefined) {
+    if (source.verdict !== "pass" && source.verdict !== "confirm" && source.verdict !== "block") {
+      throw new Error(i18n.t("invalidVerdict"));
+    }
+    const rawVerdict = source.verdict as ReviewVerdict;
+    const rawSummary = stringValue(source.summary);
+    if (rawVerdict === "confirm") {
+      const hasReason = findings.length > 0 || Boolean(rawSummary);
+      return {
+        passed: false,
+        verdict: "confirm",
+        explicitVerdict: true,
+        summary: rawSummary ?? i18n.t("confirmedDefaultSummary"),
+        findings: hasReason
+          ? findings
+          : [...findings, { ruleGroup: SUPERVISOR_RULE_GROUP, message: i18n.t("verdictConflictConfirm") }],
+        ...(target ? { target } : {}),
+        ...(actionKind ? { actionKind } : {}),
+      };
+    }
+    if (rawVerdict === "pass") {
+      return {
+        passed: true,
+        verdict: "pass",
+        explicitVerdict: true,
+        summary: rawSummary ?? i18n.t("passed"),
+        findings: findings.length > 0 ? [...findings, buildVerdictConflictFinding(true)] : findings,
+        ...(target ? { target } : {}),
+        ...(actionKind ? { actionKind } : {}),
+      };
+    }
+    // Explicit three-state verdict="block" always stays fail-closed even if findings is empty.
+    const blockSummary = rawSummary ?? i18n.t("rejected");
+    const blockFindings = findings.length > 0
+      ? findings
+      : [{ ruleGroup: SUPERVISOR_RULE_GROUP, message: rawSummary ?? i18n.t("verdictConflictBlockEmpty") }];
+    return {
+      passed: false,
+      verdict: "block",
+      explicitVerdict: true,
+      summary: blockSummary,
+      findings: blockFindings,
+      ...(target ? { target } : {}),
+      ...(actionKind ? { actionKind } : {}),
+    };
+  }
+
+  if (typeof source.passed !== "boolean") throw new Error(i18n.t("missingPassed"));
+  const summary = stringValue(source.summary) ?? (source.passed ? i18n.t("passed") : i18n.t("rejected"));
   // A rejection is honored only when the reviewer also reported a finding; a model that claims
   // passed false while listing nothing to fix would otherwise block the edit with no fix path.
   const blocked = findings.length > 0;
@@ -949,8 +1145,11 @@ export function parseReviewResponse(text: string): ParsedFileEditReviewResult {
   const passed = source.passed || !blocked;
   return {
     passed,
+    verdict: passed ? "pass" : "block",
     summary,
     findings: balanced ? findings : [...findings, buildVerdictConflictFinding(source.passed)],
+    ...(target ? { target } : {}),
+    ...(actionKind ? { actionKind } : {}),
   };
 }
 
@@ -975,10 +1174,11 @@ export function safeSerialize(value: unknown, maxChars: number): { text?: string
   }
 }
 
-/** Aggregates reviewer states with rejection taking precedence over failures. */
+/** Aggregates reviewer states with priority: rejected > confirm > failed > passed > skipped. */
 export function getOverallReviewStatus(results: FileEditReviewResult[]): FileEditReviewAudit["status"] {
   if (results.length === 0) return "skipped";
   if (results.some((result) => result.status === "rejected")) return "rejected";
+  if (results.some((result) => result.status === "confirm")) return "confirm";
   if (results.some((result) => result.status === "failed")) return "failed";
   if (results.every((result) => result.status === "passed")) return "passed";
   return "skipped";

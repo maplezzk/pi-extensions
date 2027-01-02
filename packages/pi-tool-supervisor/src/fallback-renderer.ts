@@ -22,6 +22,7 @@ type ReviewerAudit = {
   rulesFile?: string;
   rulesFiles?: string[];
   findings?: ReviewerFinding[];
+  blockedByFailurePolicy?: boolean;
 };
 
 type SupervisorAudit = {
@@ -30,6 +31,7 @@ type SupervisorAudit = {
   durationMs?: number;
   warnings?: string[];
   reviewers?: ReviewerAudit[];
+  blockedByFailurePolicy?: boolean;
 };
 
 type SupervisorAuditEntry = {
@@ -81,9 +83,13 @@ function appendSection(
   }
 }
 
-function statusView(status: string): { label: string; tone: AuditTone } {
+function statusView(status: string, blockedByFailurePolicy?: boolean): { label: string; tone: AuditTone } {
+  if (blockedByFailurePolicy && (status === "failed" || status === "rejected")) {
+    return { label: i18n.t("failedBlocked"), tone: "error" };
+  }
   const statuses: Record<string, { label: string; tone: AuditTone }> = {
     passed: { label: i18n.t("passed"), tone: "success" },
+    confirm: { label: i18n.t("confirm"), tone: "accent" },
     rejected: { label: i18n.t("rejected"), tone: "error" },
     failed: { label: i18n.t("failed"), tone: "warning" },
     skipped: { label: i18n.t("skipped"), tone: "dim" },
@@ -92,8 +98,12 @@ function statusView(status: string): { label: string; tone: AuditTone } {
   return statuses[status] ?? { label: status, tone: "muted" };
 }
 
-function reviewerStatus(status: string | undefined): { label: string; tone: AuditTone } {
+function reviewerStatus(status: string | undefined, blockedByFailurePolicy?: boolean): { label: string; tone: AuditTone } {
+  if (blockedByFailurePolicy && (status === "failed" || status === "rejected")) {
+    return { label: i18n.t("reviewerFailedBlocked"), tone: "error" };
+  }
   if (status === "passed") return { label: i18n.t("reviewerPassed"), tone: "success" };
+  if (status === "confirm") return { label: i18n.t("reviewerConfirm"), tone: "accent" };
   if (status === "rejected") return { label: i18n.t("reviewerRejected"), tone: "error" };
   if (status === "failed") return { label: i18n.t("reviewerFailed"), tone: "warning" };
   return { label: i18n.t("reviewerSkipped"), tone: "dim" };
@@ -236,7 +246,7 @@ export function buildSupervisorAuditLines(
   const warnings = Array.isArray(audit.warnings)
     ? audit.warnings.filter((warning): warning is string => typeof warning === "string" && warning.trim().length > 0)
     : [];
-  const overall = statusView(audit.status);
+  const overall = statusView(audit.status, audit.blockedByFailurePolicy);
   const metrics = [
     toolName,
     i18n.t("reviewerCount", { count: reviewers.length }),
@@ -252,7 +262,7 @@ export function buildSupervisorAuditLines(
     const sections: Array<{ label: string; text: string; details?: string[] }> = [];
     if (getString(audit.filePath)) sections.push({ label: i18n.t("file"), text: getString(audit.filePath)! });
     for (const reviewer of reviewers) {
-      const status = reviewerStatus(reviewer.status);
+      const status = reviewerStatus(reviewer.status, reviewer.blockedByFailurePolicy);
       const name = getString(reviewer.name) ?? i18n.t("reviewer");
       const duration = getFiniteNumber(reviewer.durationMs);
       const reviewerText = [status.label, name, duration === undefined ? undefined : formatDuration(duration)]

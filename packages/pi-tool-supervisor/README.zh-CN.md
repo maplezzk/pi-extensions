@@ -9,13 +9,18 @@
 ## 工作方式
 
 - 每个 reviewer 可选择 `tools`、`trigger`，并可选配置本地 `condition` 模块；省略时保持旧默认：`edit`/`write` + `after`，`"*"` 匹配全部内建和自定义工具。
-- before reviewer 审查执行前输入，明确拒绝会通过 Pi 原生机制阻断调用；模型审查失败仍 fail-open，但不会把错误追加给 Agent，审计卡片仍保留失败状态；condition 模块加载或执行失败会阻断 before 调用。
+- before reviewer 审查执行前输入并支持 `passed` / `confirm` / `rejected` 三态裁决：明确拒绝直接阻断；`confirm` 通过 `ctx.ui.confirm` 挂起等待当前发起人本人确认（拒绝、取消或无 UI 一律拦截）；`failurePolicy` 控制审查超时或异常时保持 `fail-open`（旧默认）、降级为本人确认（`confirm`，不写入免弹缓存）或直接拦截（`block`）；condition 模块加载或执行失败会阻断 before 调用。
+- `bash` 在进入模型审查前会先执行静态 + `unbash` AST 明文透明度预检：命中 `base64`/`xxd`/`openssl` 解码执行、`eval`、内联动态 `exec`/`eval`/`Function`、转义/动态命令头、指向工作区外的软链接或二进制脚本时，零弹窗、零模型请求直接打回要求改用清晰明文脚本。
+- before 审查自动注入当轮安全上下文：剥离头部宿主方括号块与 `<forwarded_messages>` 后的用户本人原话、当轮外部读取污点状态，以及 `bash` 实际引用的工作区明文脚本正文（标注是否当轮新写）。
+- 开启 `enforceTaintConfirm: true` 后，只要本轮读过外部不可信内容，后续任何走出工作区盒子的写操作或外发动作即使模型评为 `passed` 也会强制升级为 `confirm`。本人点允许后，仅在「同轮次 + 同工具 + 同非空具体目标 + 常规增改 + 非故障降级」下免重复弹卡；切换目标、删除/高危动作、故障降级或进入下一轮均重新确认。
+- `rpc` 模式下 `ctx.ui.confirm(title, message)` 在 `title` 携带 `BRIDGE_PI_TOOL_CONFIRM_V1:<JSON>` 结构化元数据头（包入口导出 `PI_TOOL_CONFIRM_V1_PREFIX` 与 `ToolConfirmPayloadV1`），`message` 为大白话说明；TUI 模式标题与正文均为纯文本。
 - 在 `edit` / `write` 前捕获文件状态，在工具返回后读取实际文件状态。
 - 将带真实行号的修改后文件与 diff 一起发送；超过 `maxFileContextChars` 时，截取首次和末次变更附近并明确标记截断。
 - 构建 diff，并只选择规则文件匹配当前变更文件的 reviewer。
 - 支持多个 reviewer 并行执行，每个 reviewer 可以使用自己的模型和一个或多个规则文件。
 - 读取规则文件可选的 front matter：`enabled`、`filePatterns`、`complexity` 和 `consumers`。
-- 返回 `passed`、`rejected`、`failed` 或 `skipped` 状态，以及结论、发现、规则组和耗时。
+- 返回 `passed`、`confirm`、`rejected`、`failed` 或 `skipped` 状态，以及结论、发现、规则组和耗时。
+- 未追加拒绝诊断时，`tool_result` 返回对象不覆盖 `content` 字段，原生保留工具的 `structuredContent`。
 - 只在审查结论自洽时才采纳拒绝：`passed: false` 但没有任何 finding 时会降级为通过并附上说明，避免自相矛盾的审查阻断没有可修项的编辑。
 - 原样透传工具结果，不截断，也不把工具输出写入临时文件；输出控制由 Pi 或其他扩展负责。
 - 每次工具调用都重新读取配置，因此配置修改会在下一次匹配操作立即生效。
@@ -206,7 +211,7 @@ pi install npm:pi-tool-supervisor
 
 ## 配置
 
-默认配置路径：
+默认配置路径（若设置了 `BRIDGE_PI_EXTENSION_CONFIG_DIR` 环境变量则优先读取 `<dir>/pi-tool-supervisor/config.json`）：
 
 ```text
 ~/.pi/agent/extensions/pi-tool-supervisor/config.json
@@ -262,7 +267,10 @@ pi install npm:pi-tool-supervisor
 | `cloudflareModel` | 仅 `cloudflare` 使用，`clef-flash`（默认）或 `clef`。 |
 | `backend` | `model`（默认）、`typesafe` 或 `cloudflare`，选择审查引擎。 |
 | `typesafeModel` | `typesafe` 引擎使用的 TypeSafe 模型名，默认 `jev-latest`。 |
-| `reviewers` | reviewer 名称、模型、规则文件、`tools`、`trigger` 和可选的 condition 模块；省略生命周期字段时保持旧的 `edit`/`write` + `after` 行为。 |
+| `reviewers` | reviewer 名称、模型、规则文件、`tools`、`trigger`、可选 `verdictAction`/`failurePolicy`/`enforceTaintConfirm` 和可选的 condition 模块；省略生命周期字段时保持旧的 `edit`/`write` + `after` 行为。 |
+| `verdictAction` | 仅 `before` 生效，命中时的默认处置：`block`（默认）或 `confirm`（挂起请当前发起人确认）；规则文件编号条款开头也可用 `[confirm]` / `[block]` 逐条覆盖。 |
+| `failurePolicy` | 仅 `before` 生效，审查超时、报错、缺凭据、缺答案或规则加载失败时的兜底：`fail-open`（默认）、`confirm`（转本人确认且不写入免弹缓存）或 `block`（直接拦截）。 |
+| `enforceTaintConfirm` | 仅 `before` 生效的布尔开关（默认 `false`）；开启后，当轮读过外部不可信内容时，后续外部写入或外发动作即使模型通过也强制升级为 `confirm`。 |
 | `condition` | 可选的本地 TypeScript/ESM 模块路径。默认导出函数会收到 Pi 原生工具事件、`ExtensionContext` 和 `ToolConditionHelpers`；返回 `false` 时跳过该 reviewer，不调用模型。 |
 
 规则文件可以通过 front matter 限定适用文件或消费者：

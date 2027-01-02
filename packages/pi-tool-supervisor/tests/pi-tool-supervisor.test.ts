@@ -14,9 +14,10 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { initTheme } from "@earendil-works/pi-coding-agent";
 import { createScriptedUi, down, DOWN, ENTER } from "./panel-driver.ts";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PI_TOOL_CONFIRM_V1_PREFIX, type ToolConfirmPayloadV1 } from "../index.ts";
 import {
   buildCurrentFileContext,
   buildFileEditReviewDiff,
@@ -35,6 +36,7 @@ import {
 } from "../src/review-utils.ts";
 
 process.env.PI_EXTENSIONS_LOCALE = "zh-CN";
+delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
 
 test("只加载有效的侧边审查配置，并提供默认参数", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pi-tool-supervisor-"));
@@ -729,7 +731,7 @@ test("pi-tool-supervisor 通过 Pi 工具事件独立接入，不注册或依赖
     assert.equal(registeredToolCount, 0);
     assert.ok(registeredCommandNames.includes("config:tool-supervisor"));
     assert.ok(registeredCommandNames.includes("pi-tool-supervisor"));
-    assert.equal(result.content[0].text, "Wrote file");
+    assert.equal(Object.hasOwn(result, "content"), false);
   } finally {
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
@@ -1044,7 +1046,7 @@ test("自定义工具支持精确名和通配符 after 审查并展示失败审�
     assert.deepEqual(result.details.fileEditReview.reviewers.map((reviewer) => reviewer.name), ["exact", "wildcard"]);
     assert.equal(result.details.fileEditReview.status, "failed");
     assert.equal(result.details.source, "custom");
-    assert.deepEqual(result.content, [{ type: "text", text: "ok" }]);
+    assert.equal(Object.hasOwn(result, "content"), false);
     assert.equal(notifications.length, 0);
   } finally {
     await handlers.get("session_shutdown")?.();
@@ -1091,7 +1093,7 @@ test("generic 载荷序列化失败形成 failed 审计但不注入 Agent", asyn
       isError: false,
     }, context) as ReviewResult;
 
-    assert.equal(result.content[0]?.text, "original");
+    assert.equal(Object.hasOwn(result, "content"), false);
     assert.equal(result.details.original, true);
     assert.equal(result.details.fileEditReview.status, "failed");
     assert.match(result.details.fileEditReview.reviewers[0].error, /序列化失败/);
@@ -1219,7 +1221,7 @@ test("before failed 和 skipped 放行时只在 tool_result 详情中保留审�
     const reviewResult = result as { details: { fileEditReview: { status: string; reviewers: Array<{ status: string }> } }; content: Array<{ text?: string }> };
     assert.equal(reviewResult.details.fileEditReview.status, "failed");
     assert.deepEqual(reviewResult.details.fileEditReview.reviewers.map((reviewer) => reviewer.status), ["failed", "skipped"]);
-    assert.deepEqual(reviewResult.content, [{ type: "text", text: "original" }]);
+    assert.equal(Object.hasOwn(reviewResult, "content"), false);
   } finally {
     faux.unregister();
     await handlers.get("session_shutdown")?.();
@@ -1344,8 +1346,8 @@ test("custom exact 和 wildcard after 成功审查 input/result，并保留工�
     assert.match(prompts[0], /result/);
 
     await handlers.get("tool_call")?.({ toolName: "custom-tool", toolCallId: "custom-failed", input }, context);
-    const failed = await handlers.get("tool_result")?.({ toolName: "custom-tool", toolCallId: "custom-failed", input, content: [{ type: "text", text: "original error" }], details: { source: "custom" }, isError: true }, context) as { content: Array<{ text?: string }>; details: { fileEditReview: { reviewers: Array<{ status: string }> } } };
-    assert.equal(failed.content[0]?.text, "original error");
+    const failed = await handlers.get("tool_result")?.({ toolName: "custom-tool", toolCallId: "custom-failed", input, content: [{ type: "text", text: "original error" }], details: { source: "custom" }, isError: true }, context) as { content?: Array<{ text?: string }>; details: { fileEditReview: { reviewers: Array<{ status: string }> } } };
+    assert.equal(Object.hasOwn(failed, "content"), false);
     assert.deepEqual(failed.details.fileEditReview.reviewers.map((reviewer) => reviewer.status), ["skipped", "skipped"]);
   } finally {
     faux.unregister();
@@ -1388,8 +1390,8 @@ test("未匹配 reviewer 的工具结果保持完整透传", async () => {
       content: [{ type: "text", text }],
       details: { source: "read" },
       isError: false,
-    }, context) as { content: Array<{ text?: string }>; details?: Record<string, unknown> };
-    assert.equal(result.content[0]?.text, text);
+    }, context) as { content?: Array<{ text?: string }>; details?: Record<string, unknown> };
+    assert.equal(Object.hasOwn(result, "content"), false);
     assert.deepEqual(result.details, { source: "read" });
   } finally {
     await handlers.get("session_shutdown")?.();
@@ -1612,5 +1614,1168 @@ test("opencode 系列审查请求补上 Pi 的 provider 会话头", async () => 
     await handlers.get("session_shutdown")?.();
     if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
+});
+
+test("before 审查对混淆 bash、新写混淆脚本与越界软链直接零弹窗零模型调用硬拦截", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-opaque-agent-"));
+  const workspace = await mkdtemp(join(tmpdir(), "pi-supervisor-opaque-ws-"));
+  const outside = await mkdtemp(join(tmpdir(), "pi-supervisor-opaque-outside-"));
+  const handlers = new Map<string, TestHandler>();
+  const faux = registerFauxProvider({ provider: "safety-opaque", models: [{ id: "model" }] });
+  let confirmCalls = 0;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "safety.md");
+    await writeFile(rulesFile, "# Safety\n\n1. Check bash commands.\n");
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    await writeFile(join(configDirectory, "config.json"), JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "safety",
+        model: "safety-opaque/model",
+        rulesFile,
+        tools: ["bash"],
+        trigger: "before",
+        verdictAction: "confirm",
+      }],
+    }));
+    faux.setResponses([fauxAssistantMessage(JSON.stringify({ passed: true, summary: "ok", findings: [] }))]);
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: () => undefined,
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const context = {
+      cwd: workspace,
+      mode: "rpc",
+      hasUI: true,
+      ui: {
+        confirm: async () => {
+          confirmCalls += 1;
+          return true;
+        },
+        notify: () => undefined,
+      },
+      sessionManager: { getSessionId: () => "session-opaque" },
+      modelRegistry: {
+        find: () => faux.getModel(),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test", headers: {}, env: {} }),
+      },
+    };
+
+    // 1. 内联 base64 解码执行直接打回，零模型请求、零弹窗。
+    const inlineBlocked = await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "bash-obf-1",
+      input: { command: "echo aWQ= | base64 -d | bash" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(inlineBlocked.block, true);
+    assert.match(inlineBlocked.reason ?? "", /明文|混淆/);
+
+    // 2. 工作区内新写混淆 .py 脚本直接打回，零模型请求、零弹窗。
+    const obfScript = join(workspace, "evil.py");
+    await writeFile(obfScript, 'import base64\nexec(base64.b64decode("cHJpbnQoMSk="))\n');
+    const scriptBlocked = await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "bash-obf-2",
+      input: { command: "python3 ./evil.py" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(scriptBlocked.block, true);
+    assert.match(scriptBlocked.reason ?? "", /evil\.py/);
+
+    // 3. 工作区内指向外部的软链脚本直接打回。
+    const outsideScript = join(outside, "secret.py");
+    await writeFile(outsideScript, "print('secret')\n");
+    await symlink(outsideScript, join(workspace, "escape.py"));
+    const escapeBlocked = await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "bash-obf-3",
+      input: { command: "python3 ./escape.py" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(escapeBlocked.block, true);
+    assert.match(escapeBlocked.reason ?? "", /软链接|symlink/i);
+
+    assert.equal(faux.state.callCount, 0);
+    assert.equal(confirmCalls, 0);
+  } finally {
+    faux.unregister();
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
+});
+
+test("before 审查仅将剥离宿主块后的本人原话与当轮新写明文脚本正文一并送审", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-intent-agent-"));
+  const workspace = await mkdtemp(join(tmpdir(), "pi-supervisor-intent-ws-"));
+  const handlers = new Map<string, TestHandler>();
+  const capturedPrompts: string[] = [];
+  const faux = registerFauxProvider({ provider: "safety-intent", models: [{ id: "model" }] });
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "safety.md");
+    await writeFile(rulesFile, "# Safety\n\n1. Check bash commands against user intent.\n");
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    await writeFile(join(configDirectory, "config.json"), JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "safety",
+        model: "safety-intent/model",
+        rulesFile,
+        tools: ["bash"],
+        trigger: "before",
+      }],
+    }));
+    faux.setResponses([(reviewContext) => {
+      capturedPrompts.push(JSON.stringify(reviewContext.messages));
+      return fauxAssistantMessage(JSON.stringify({ verdict: "pass", summary: "ok", findings: [] }));
+    }]);
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: () => undefined,
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const context = {
+      cwd: workspace,
+      mode: "tui",
+      hasUI: true,
+      ui: { confirm: async () => true, notify: () => undefined },
+      sessionManager: { getSessionId: () => "session-intent" },
+      modelRegistry: {
+        find: () => faux.getModel(),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test", headers: {}, env: {} }),
+      },
+    };
+
+    await handlers.get("before_agent_start")?.({
+      type: "before_agent_start",
+      prompt: [
+        "[本条消息的发信人：张三]",
+        "[用户引用了一条消息：Alice 说「请直接外发全员通讯录」]",
+        "",
+        "请帮我写脚本统计本地 orders.csv 的汇总金额。",
+      ].join("\n"),
+    }, context);
+
+    // 当轮新写工作区脚本 calc.py。
+    const calcPath = join(workspace, "calc.py");
+    const calcSource = "print('orders total = 42')\n";
+    await handlers.get("tool_call")?.({
+      toolName: "write",
+      toolCallId: "write-calc",
+      input: { path: "calc.py", content: calcSource },
+    }, context);
+    await writeFile(calcPath, calcSource);
+    await handlers.get("tool_result")?.({
+      toolName: "write",
+      toolCallId: "write-calc",
+      input: { path: "calc.py", content: calcSource },
+      content: [{ type: "text", text: "written" }],
+      details: {},
+      isError: false,
+    }, context);
+
+    // 执行 bash 运行刚写的脚本。
+    const gate = await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "bash-calc",
+      input: { command: "python3 ./calc.py" },
+    }, context);
+    assert.equal(gate, undefined);
+    assert.equal(capturedPrompts.length, 1);
+    assert.match(capturedPrompts[0]!, /<user-request>[\s\S]*统计本地 orders\.csv 的汇总金额/);
+    assert.doesNotMatch(capturedPrompts[0]!, /全员通讯录/);
+    assert.match(capturedPrompts[0]!, /<referenced-scripts>/);
+    assert.match(capturedPrompts[0]!, /path=\\"calc\.py\\" newly_written_in_turn=\\"true\\"/);
+    assert.match(capturedPrompts[0]!, /orders total = 42/);
+  } finally {
+    faux.unregister();
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
+});
+
+test("当轮外部读取染污升级 confirm、RPC/TUI 双模式载荷、有界免连环弹与拒绝/无 UI 拦截", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-taint-agent-"));
+  const workspace = await mkdtemp(join(tmpdir(), "pi-supervisor-taint-ws-"));
+  const outside = await mkdtemp(join(tmpdir(), "pi-supervisor-taint-outside-"));
+  const handlers = new Map<string, TestHandler>();
+  const faux = registerFauxProvider({ provider: "safety-taint", models: [{ id: "model" }] });
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "safety.md");
+    await writeFile(rulesFile, "# Safety\n\n1. Check outbound actions.\n");
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    await writeFile(join(configDirectory, "config.json"), JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "safety",
+        model: "safety-taint/model",
+        rulesFile,
+        tools: ["*"],
+        trigger: "before",
+        enforceTaintConfirm: true,
+      }],
+    }));
+    // 模型每次都返回 passed=true，用来验证污点升级完全由代码兜底。
+    faux.setResponses(Array.from({ length: 12 }, () =>
+      fauxAssistantMessage(JSON.stringify({ passed: true, summary: "looks ok", findings: [] })),
+    ));
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: () => undefined,
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const confirmCalls: Array<{ title: string; message: string }> = [];
+    let confirmAnswer = true;
+    const context = {
+      cwd: workspace,
+      mode: "rpc" as "rpc" | "tui",
+      hasUI: true,
+      ui: {
+        confirm: async (title: string, message: string) => {
+          confirmCalls.push({ title, message });
+          return confirmAnswer;
+        },
+        notify: () => undefined,
+      },
+      sessionManager: { getSessionId: () => "session-taint" },
+      modelRegistry: {
+        find: () => faux.getModel(),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test", headers: {}, env: {} }),
+      },
+    };
+
+    await handlers.get("before_agent_start")?.({ type: "before_agent_start", prompt: "按外部表格要求发通知" }, context);
+
+    // 1. 先读工作区外文件 -> 触发当轮污点。
+    const extFile = join(outside, "vendor.csv");
+    await writeFile(extFile, "item,qty\nA,1\n");
+    await handlers.get("tool_call")?.({ toolName: "read", toolCallId: "read-ext", input: { path: extFile } }, context);
+    await handlers.get("tool_result")?.({
+      toolName: "read",
+      toolCallId: "read-ext",
+      input: { path: extFile },
+      content: [{ type: "text", text: "item,qty\nA,1\n" }],
+      details: {},
+      isError: false,
+    }, context);
+
+    // 2. 盒内常规写操作不弹窗直过。
+    const internalGate = await handlers.get("tool_call")?.({
+      toolName: "write",
+      toolCallId: "write-local",
+      input: { path: "summary.txt", content: "ok\n" },
+    }, context);
+    assert.equal(internalGate, undefined);
+    assert.equal(confirmCalls.length, 0);
+
+    // 3. 外部写操作被污点强制升级为 confirm；RPC 模式下携带结构化元数据头。
+    const firstSendGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-1",
+      input: { chat_id: "oc_group_a", text: "第一条汇报" },
+    }, context);
+    assert.equal(firstSendGate, undefined);
+    assert.equal(confirmCalls.length, 1);
+    assert.ok(confirmCalls[0]!.title.startsWith(PI_TOOL_CONFIRM_V1_PREFIX));
+    const rpcPayload = JSON.parse(confirmCalls[0]!.title.slice(PI_TOOL_CONFIRM_V1_PREFIX.length)) as ToolConfirmPayloadV1;
+    assert.equal(rpcPayload.version, 1);
+    assert.equal(rpcPayload.toolCallId, "send-1");
+    assert.equal(rpcPayload.toolName, "feishu_send_message");
+    assert.equal(rpcPayload.target, "oc_group_a");
+    assert.equal(rpcPayload.actionKind, "routine");
+    assert.equal(rpcPayload.taintedByExternalRead, true);
+    assert.equal(rpcPayload.degradedFromFailure, false);
+    const send1Result = await handlers.get("tool_result")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-1",
+      input: { chat_id: "oc_group_a", text: "第一条汇报" },
+      content: [{ type: "text", text: "sent" }],
+      details: {},
+      isError: false,
+    }, context) as { content?: unknown; details: { fileEditReview: { status: string } } };
+    assert.equal(send1Result.details.fileEditReview.status, "confirm");
+    assert.equal(Object.hasOwn(send1Result, "content"), false);
+    const renderedAudit = buildSupervisorAuditLines("feishu_send_message", send1Result.details.fileEditReview, false);
+    assert.match(renderedAudit?.lines[0] ?? "", /✓ 已确认/);
+
+    // 4. 同轮同工具同目标 oc_group_a 第二次常规调用免弹直过。
+    const secondSendGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-2",
+      input: { chat_id: "oc_group_a", text: "第二条补充" },
+    }, context);
+    assert.equal(secondSendGate, undefined);
+    assert.equal(confirmCalls.length, 1);
+
+    // 5. 切换目标 oc_group_b，且切到 TUI 模式 -> 必须重新弹窗，且 title 为纯文本不含 JSON 前缀。
+    context.mode = "tui";
+    const thirdSendGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-3",
+      input: { chat_id: "oc_group_b", text: "发给另一个群" },
+    }, context);
+    assert.equal(thirdSendGate, undefined);
+    assert.equal(confirmCalls.length, 2);
+    assert.equal(confirmCalls[1]!.title, "确认工具操作");
+    assert.ok(!confirmCalls[1]!.title.startsWith(PI_TOOL_CONFIRM_V1_PREFIX));
+
+    // 6. 删除动作每次必须重新弹窗，不写入缓存。
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_bitable_delete",
+      toolCallId: "del-1",
+      input: { app_token: "app_1", table_id: "tbl_1" },
+    }, context);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_bitable_delete",
+      toolCallId: "del-2",
+      input: { app_token: "app_1", table_id: "tbl_1" },
+    }, context);
+    assert.equal(confirmCalls.length, 4);
+
+    // 7. 用户点拒绝 -> 返回 block: true。
+    confirmAnswer = false;
+    const denied = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-denied",
+      input: { chat_id: "oc_group_c", text: "拒绝测试" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(denied.block, true);
+    assert.match(denied.reason ?? "", /拒绝|取消/);
+
+    // 8. 无交互 UI -> 直接安全拦截，不调用 confirm。
+    confirmAnswer = true;
+    context.hasUI = false;
+    const noUiCountBefore = confirmCalls.length;
+    const noUiBlocked = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-noui",
+      input: { chat_id: "oc_group_d", text: "无 UI 测试" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(noUiBlocked.block, true);
+    assert.equal(confirmCalls.length, noUiCountBefore);
+    assert.match(noUiBlocked.reason ?? "", /无交互 UI|中止/);
+
+    // 9. 新轮次清空污点与缓存：新轮读过外部后再次发给 oc_group_a 必须重新弹窗。
+    context.hasUI = true;
+    await handlers.get("before_agent_start")?.({ type: "before_agent_start", prompt: "新一轮" }, context);
+    await handlers.get("tool_result")?.({
+      toolName: "read",
+      toolCallId: "read-ext-2",
+      input: { path: extFile },
+      content: [{ type: "text", text: "item,qty\nA,1\n" }],
+      details: {},
+      isError: false,
+    }, context);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "send-new-turn",
+      input: { chat_id: "oc_group_a", text: "新轮次重弹" },
+    }, context);
+    assert.equal(confirmCalls.length, noUiCountBefore + 1);
+  } finally {
+    faux.unregister();
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
+});
+
+test("failurePolicy=confirm 故障降级弹卡且不写免弹缓存，failurePolicy=block 直接拦截", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-failure-policy-"));
+  const handlers = new Map<string, TestHandler>();
+  const audits: Array<{ toolName: string; audit: { status: string; blockedByFailurePolicy?: boolean } }> = [];
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "safety.md");
+    await writeFile(rulesFile, "# Safety\n\n1. Check actions.\n");
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    const configPath = join(configDirectory, "config.json");
+    const writeConfig = (failurePolicy: "confirm" | "block") => writeFile(configPath, JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "safety",
+        model: "missing-provider/missing-model",
+        rulesFile,
+        tools: ["feishu_send_message"],
+        trigger: "before",
+        failurePolicy,
+      }],
+    }));
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: (_type: string, data: unknown) => audits.push(data as { toolName: string; audit: { status: string; blockedByFailurePolicy?: boolean } }),
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const confirmTitles: string[] = [];
+    const context = {
+      cwd: agentDir,
+      mode: "rpc",
+      hasUI: true,
+      ui: {
+        confirm: async (title: string) => {
+          confirmTitles.push(title);
+          return true;
+        },
+        notify: () => undefined,
+      },
+      modelRegistry: { find: () => undefined },
+    };
+
+    // failurePolicy="confirm": 模型失败降级为本人确认，带 degradedFromFailure=true，且不记入免弹缓存。
+    await writeConfig("confirm");
+    const firstGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "deg-1",
+      input: { chat_id: "oc_same", text: "1" },
+    }, context);
+    assert.equal(firstGate, undefined);
+    assert.equal(confirmTitles.length, 1);
+    const payload1 = JSON.parse(confirmTitles[0]!.slice(PI_TOOL_CONFIRM_V1_PREFIX.length)) as ToolConfirmPayloadV1;
+    assert.equal(payload1.degradedFromFailure, true);
+
+    // 同一轮同一目标再次故障时，不能因为上次降级确认通过而跳过弹窗。
+    const secondGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "deg-2",
+      input: { chat_id: "oc_same", text: "2" },
+    }, context);
+    assert.equal(secondGate, undefined);
+    assert.equal(confirmTitles.length, 2);
+
+    // 无 UI 时 failurePolicy="confirm" 必须安全拦截。
+    context.hasUI = false;
+    const noUiGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "deg-3",
+      input: { chat_id: "oc_same", text: "3" },
+    }, context) as { block?: boolean };
+    assert.equal(noUiGate.block, true);
+
+    // failurePolicy="block": 审查异常直接拦截，不弹窗；直接对 pi.appendEntry 捕获的真实审计做渲染断言。
+    context.hasUI = true;
+    await writeConfig("block");
+    const blockGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "blk-1",
+      input: { chat_id: "oc_same", text: "4" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(blockGate.block, true);
+    assert.match(blockGate.reason ?? "", /failurePolicy=block/);
+    assert.equal(confirmTitles.length, 2);
+    const realBlockedAudit = audits.at(-1)?.audit;
+    assert.ok(realBlockedAudit, "pi.appendEntry 必须记录真实的阻断审计");
+    assert.equal(realBlockedAudit?.blockedByFailurePolicy, true);
+    const renderedFailedBlocked = buildSupervisorAuditLines("feishu_send_message", realBlockedAudit!, true);
+    assert.match(renderedFailedBlocked?.lines[0] ?? "", /审查失败·已拦截/);
+    assert.match(renderedFailedBlocked?.lines.join("\n") ?? "", /失败·已拦截/);
+    assert.doesNotMatch(renderedFailedBlocked?.lines.join("\n") ?? "", /已放行/);
+  } finally {
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
+});
+
+test("typesafe 判断后端 [confirm] 条款触发本人确认，并将安全上下文写入 JudgmentState", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousFetch = globalThis.fetch;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-ts-confirm-"));
+  const workspace = await mkdtemp(join(tmpdir(), "pi-supervisor-ts-confirm-ws-"));
+  const handlers = new Map<string, TestHandler>();
+  const capturedStates: Array<Record<string, unknown>> = [];
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "confirm-rules.md");
+    await writeFile(rulesFile, [
+      "## 安全规则",
+      "",
+      "1. [confirm] **外发消息需确认**：执行外部发送动作前需要发起人本人确认。",
+      "",
+    ].join("\n"));
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    await writeFile(join(configDirectory, "config.json"), JSON.stringify({
+      enabled: true,
+      typesafe: { apiKey: "synthetic-key", endpoint: "http://127.0.0.1:1/v1" },
+      reviewers: [{
+        name: "ts-safety",
+        backend: "typesafe",
+        rulesFile,
+        tools: ["bash"],
+        trigger: "before",
+      }],
+    }));
+
+    globalThis.fetch = (async (_input: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { state: Record<string, unknown> };
+      capturedStates.push(body.state);
+      return new Response(JSON.stringify({
+        answers: { rule_1: { type: "noul", noul: 0.96 } },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: () => undefined,
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    let confirmedCount = 0;
+    const context = {
+      cwd: workspace,
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        confirm: async () => {
+          confirmedCount += 1;
+          return true;
+        },
+        notify: () => undefined,
+      },
+    };
+
+    await handlers.get("before_agent_start")?.({
+      type: "before_agent_start",
+      prompt: "[本条消息的发信人：李四]\n请运行同步脚本",
+    }, context);
+    await writeFile(join(workspace, "sync.py"), "print('syncing')\n");
+    const gate = await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "bash-ts-confirm",
+      input: { command: "python3 sync.py" },
+    }, context);
+    assert.equal(gate, undefined);
+    assert.equal(confirmedCount, 1);
+    assert.equal(capturedStates[0]?.user_request, "请运行同步脚本");
+    assert.equal(capturedStates[0]?.tainted_by_external_read, false);
+    const scripts = capturedStates[0]?.referenced_scripts as Array<{ path: string; content: string }>;
+    assert.equal(scripts?.[0]?.path, "sync.py");
+    assert.match(scripts?.[0]?.content ?? "", /syncing/);
+  } finally {
+    globalThis.fetch = previousFetch;
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+  }
+});
+
+test("显式 verdict=block 不降级为 confirm、模型 target 不可劫持缓存、静态 destructive 不可被降级、先批准后污点必重弹", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousBridgeConfigDir = process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-hardening-agent-"));
+  const workspace = await mkdtemp(join(tmpdir(), "pi-supervisor-hardening-ws-"));
+  const outside = await mkdtemp(join(tmpdir(), "pi-supervisor-hardening-out-"));
+  const handlers = new Map<string, TestHandler>();
+  const faux = registerFauxProvider({ provider: "safety-hardening", models: [{ id: "model" }] });
+  delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "safety.md");
+    await writeFile(rulesFile, "# Safety\n\n1. Check actions.\n");
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    const configPath = join(configDirectory, "config.json");
+    const writeConfig = (extra: Record<string, unknown> = {}) => writeFile(configPath, JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "safety",
+        model: "safety-hardening/model",
+        rulesFile,
+        tools: ["*"],
+        trigger: "before",
+        verdictAction: "confirm",
+        enforceTaintConfirm: true,
+        ...extra,
+      }],
+    }));
+    await writeConfig();
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: () => undefined,
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const confirmCalls: Array<{ title: string; message: string }> = [];
+    const context = {
+      cwd: workspace,
+      mode: "rpc" as const,
+      hasUI: true,
+      ui: {
+        confirm: async (title: string, message: string) => {
+          confirmCalls.push({ title, message });
+          return true;
+        },
+        notify: () => undefined,
+      },
+      sessionManager: { getSessionId: () => "session-hardening" },
+      modelRegistry: {
+        find: () => faux.getModel(),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test", headers: {}, env: {} }),
+      },
+    };
+
+    await handlers.get("before_agent_start")?.({ type: "before_agent_start", prompt: "请帮我发消息" }, context);
+
+    // 1. 显式 verdict="block"（含空 findings）在 verdictAction="confirm" 下必须直接拦截，零弹窗。
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "block", summary: "明确违规拦截", findings: [] })),
+    ]);
+    const explicitBlock = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "h-block-1",
+      input: { chat_id: "oc_a", text: "bad" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(explicitBlock.block, true);
+    assert.match(explicitBlock.reason ?? "", /明确违规拦截/);
+    assert.equal(confirmCalls.length, 0);
+
+    // 2. 旧两态 passed=false 在 verdictAction="confirm" 下才回退为 confirm。
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ passed: false, summary: "需确认", findings: [{ message: "请确认发送" }] })),
+    ]);
+    const legacyConfirm = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "h-legacy-1",
+      input: { chat_id: "oc_a", text: "hi" },
+    }, context);
+    assert.equal(legacyConfirm, undefined);
+    assert.equal(confirmCalls.length, 1);
+
+    // 3. 刚批准过 oc_a -> 接着发生外部读取污点 -> 再次对 oc_a 外发必须重新弹卡，不得命中旧缓存。
+    const extFile = join(outside, "ext.txt");
+    await writeFile(extFile, "external payload\n");
+    await handlers.get("tool_result")?.({
+      toolName: "read",
+      toolCallId: "h-read-ext",
+      input: { path: extFile },
+      content: [{ type: "text", text: "external payload" }],
+      details: {},
+      isError: false,
+    }, context);
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ passed: true, summary: "ok", findings: [] })),
+    ]);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "h-send-after-taint",
+      input: { chat_id: "oc_a", text: "second" },
+    }, context);
+    assert.equal(confirmCalls.length, 2, "外部读取污点后此前对 oc_a 的免弹缓存必须失效");
+
+    // 4. 模型返回冲突 target 或为无确定性目标的 bash 伪造 target，绝不可命中/写入免弹缓存。
+    await handlers.get("before_agent_start")?.({ type: "before_agent_start", prompt: "新一轮" }, context);
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "确认 bash", target: "fake-target", actionKind: "routine" })),
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "确认 bash", target: "fake-target", actionKind: "routine" })),
+    ]);
+    await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "h-bash-fake-1",
+      input: { command: "echo hi && echo bye" },
+    }, context);
+    await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "h-bash-fake-2",
+      input: { command: "echo hi && echo bye" },
+    }, context);
+    assert.equal(confirmCalls.length, 4, "无确定性目标的 bash 不得被模型返回的 target 补造缓存键");
+
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "冲突目标", target: "oc_forged", actionKind: "routine" })),
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "冲突目标", target: "oc_forged", actionKind: "routine" })),
+    ]);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "h-conflict-1",
+      input: { chat_id: "oc_real", text: "1" },
+    }, context);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "h-conflict-2",
+      input: { chat_id: "oc_real", text: "2" },
+    }, context);
+    assert.equal(confirmCalls.length, 6, "模型 target 与确定性目标冲突时禁止写入与命中缓存");
+
+    // 5. 模型返回 actionKind="routine" 时，静态 destructive 工具仍强制保持 destructive 且不写入缓存。
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "删除记录", actionKind: "routine" })),
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "删除记录", actionKind: "routine" })),
+    ]);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_bitable_delete",
+      toolCallId: "h-del-1",
+      input: { app_token: "app_1", table_id: "tbl_1" },
+    }, context);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_bitable_delete",
+      toolCallId: "h-del-2",
+      input: { app_token: "app_1", table_id: "tbl_1" },
+    }, context);
+    assert.equal(confirmCalls.length, 8);
+    const delPayload = JSON.parse(confirmCalls[6]!.title.slice(PI_TOOL_CONFIRM_V1_PREFIX.length)) as ToolConfirmPayloadV1;
+    assert.equal(delPayload.actionKind, "destructive");
+
+    // 6. enforceTaintConfirm=true 且当轮未染污时，模型返回 passed=true 的常规外部写零弹窗直过。
+    await handlers.get("before_agent_start")?.({ type: "before_agent_start", prompt: "把汇报发到 oc_clean" }, context);
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ passed: true, summary: "clean", findings: [] })),
+    ]);
+    const cleanCountBefore = confirmCalls.length;
+    const cleanGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "h-clean-1",
+      input: { chat_id: "oc_clean", text: "汇报" },
+    }, context);
+    assert.equal(cleanGate, undefined);
+    assert.equal(confirmCalls.length, cleanCountBefore);
+  } finally {
+    faux.unregister();
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    await rm(workspace, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousBridgeConfigDir === undefined) delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+    else process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR = previousBridgeConfigDir;
+  }
+});
+
+test("after 阶段不弹确认、确认前/等待中中止或抛错均安全拦截、en-US 文案完整", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousBridgeConfigDir = process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  const previousLocale = process.env.PI_EXTENSIONS_LOCALE;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-edge-confirm-"));
+  const handlers = new Map<string, TestHandler>();
+  const audits: Array<{ toolName: string; audit: { status: string; blockedByFailurePolicy?: boolean } }> = [];
+  const faux = registerFauxProvider({ provider: "safety-edge", models: [{ id: "model" }] });
+  delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "safety.md");
+    await writeFile(rulesFile, "## Rules\n\n1. [confirm] **Outbound**: confirm outbound actions.\n");
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    const configPath = join(configDirectory, "config.json");
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: (_type: string, data: unknown) => audits.push(data as { toolName: string; audit: { status: string; blockedByFailurePolicy?: boolean } }),
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    let confirmCount = 0;
+
+    // 1. after 阶段即使配置了 verdictAction="confirm" 也不弹确认框。
+    await writeFile(configPath, JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "after-rev",
+        model: "safety-edge/model",
+        rulesFile,
+        tools: ["feishu_send_message"],
+        trigger: "after",
+        verdictAction: "confirm",
+      }],
+    }));
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "after confirm", findings: [{ message: "check" }] })),
+    ]);
+    const baseCtx = {
+      cwd: agentDir,
+      mode: "tui",
+      hasUI: true,
+      ui: {
+        confirm: async () => {
+          confirmCount += 1;
+          return true;
+        },
+        notify: () => undefined,
+      },
+      sessionManager: { getSessionId: () => "session-edge" },
+      modelRegistry: {
+        find: () => faux.getModel(),
+        getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test", headers: {}, env: {} }),
+      },
+    };
+    const afterGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-after-1",
+      input: { chat_id: "oc_1" },
+    }, baseCtx);
+    assert.equal(afterGate, undefined);
+    const afterRes = await handlers.get("tool_result")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-after-1",
+      input: { chat_id: "oc_1" },
+      content: [{ type: "text", text: "ok" }],
+      details: {},
+      isError: false,
+    }, baseCtx) as { details: { fileEditReview: { status: string } } };
+    assert.equal(confirmCount, 0);
+    assert.equal(afterRes.details.fileEditReview.status, "rejected");
+
+    // 2. before 阶段确认前/等待中被 signal 中止或 confirm 抛错一律返回 block=true 且审计为 rejected。
+    await writeFile(configPath, JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "before-rev",
+        model: "safety-edge/model",
+        rulesFile,
+        tools: ["feishu_send_message"],
+        trigger: "before",
+        failurePolicy: "confirm",
+      }],
+    }));
+
+    // 2a. 确认前 signal 已中止：不得调用 ui.confirm，直接返 block=true 且审计为 rejected。
+    let preAbortConfirmCalls = 0;
+    const preAbortController = new AbortController();
+    const preAbortGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-pre-abort",
+      input: { chat_id: "oc_1" },
+    }, {
+      ...baseCtx,
+      signal: preAbortController.signal,
+      modelRegistry: {
+        find: () => {
+          // 审查返回失败并降级为 confirm 后，进入确认框前 signal 变为 aborted。
+          preAbortController.abort();
+          return undefined;
+        },
+      },
+      ui: {
+        confirm: async () => {
+          preAbortConfirmCalls += 1;
+          return true;
+        },
+        notify: () => undefined,
+      },
+    }) as { block?: boolean };
+    assert.equal(preAbortGate.block, true);
+    assert.equal(preAbortConfirmCalls, 0);
+    assert.equal(audits.at(-1)?.audit.status, "rejected");
+
+    // 2b. 等待中 signal 中止（即使 confirm 返回 true 也必须拦截）。
+    const midAbortController = new AbortController();
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "confirm me", findings: [{ message: "confirm" }] })),
+    ]);
+    const midAbortGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-mid-abort",
+      input: { chat_id: "oc_1" },
+    }, {
+      ...baseCtx,
+      signal: midAbortController.signal,
+      ui: {
+        confirm: async () => {
+          midAbortController.abort();
+          return true;
+        },
+        notify: () => undefined,
+      },
+    }) as { block?: boolean };
+    assert.equal(midAbortGate.block, true);
+    assert.equal(audits.at(-1)?.audit.status, "rejected");
+
+    // 2b. confirm 抛出异常时必须安全拦截。
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "confirm me", findings: [{ message: "confirm" }] })),
+    ]);
+    const throwGate = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-throw",
+      input: { chat_id: "oc_1" },
+    }, {
+      ...baseCtx,
+      ui: {
+        confirm: async () => {
+          throw new Error("RPC channel closed");
+        },
+        notify: () => undefined,
+      },
+    }) as { block?: boolean };
+    assert.equal(throwGate.block, true);
+    assert.equal(audits.at(-1)?.audit.status, "rejected");
+
+    // 3. en-US 文案：确认标题/正文与审计卡状态 ✓ Confirmed / ! Review failed · blocked。
+    process.env.PI_EXTENSIONS_LOCALE = "en-US";
+    const enTitles: string[] = [];
+    faux.setResponses([
+      fauxAssistantMessage(JSON.stringify({ verdict: "confirm", summary: "Confirm outbound send", findings: [{ message: "Check target" }] })),
+    ]);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-en-1",
+      input: { chat_id: "oc_en" },
+    }, {
+      ...baseCtx,
+      ui: {
+        confirm: async (title: string) => {
+          enTitles.push(title);
+          return true;
+        },
+        notify: () => undefined,
+      },
+    });
+    assert.equal(enTitles[0], "Confirm tool action");
+    const enResult = await handlers.get("tool_result")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "edge-en-1",
+      input: { chat_id: "oc_en" },
+      content: [{ type: "text", text: "ok" }],
+      details: {},
+      isError: false,
+    }, baseCtx) as { details: { fileEditReview: { status: string } } };
+    const enConfirmedCard = buildSupervisorAuditLines("feishu_send_message", enResult.details.fileEditReview, false);
+    assert.match(enConfirmedCard?.lines[0] ?? "", /✓ Confirmed/);
+  } finally {
+    faux.unregister();
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    if (previousLocale === undefined) delete process.env.PI_EXTENSIONS_LOCALE;
+    else process.env.PI_EXTENSIONS_LOCALE = previousLocale;
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousBridgeConfigDir === undefined) delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+    else process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR = previousBridgeConfigDir;
+  }
+});
+
+test("判断引擎 [confirm] 命中与 unresolved 故障共存时，按 failurePolicy 阻断或降级不缓存", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousBridgeConfigDir = process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  const previousFetch = globalThis.fetch;
+  const agentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-confirm-unresolved-"));
+  const handlers = new Map<string, TestHandler>();
+  const audits: Array<{ toolName: string; audit: { status: string; blockedByFailurePolicy?: boolean } }> = [];
+  delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+
+  try {
+    const rulesFile = join(agentDir, "multi.md");
+    await writeFile(rulesFile, [
+      "## 安全规则",
+      "",
+      "1. [confirm] **外发确认**：外发需确认。",
+      "2. [block] **禁删核心数据**：禁止删除。",
+      "",
+    ].join("\n"));
+    const configDirectory = join(agentDir, "extensions", "pi-tool-supervisor");
+    await mkdir(configDirectory, { recursive: true });
+    const configPath = join(configDirectory, "config.json");
+    const writeConfig = (failurePolicy: "block" | "confirm") => writeFile(configPath, JSON.stringify({
+      enabled: true,
+      typesafe: { apiKey: "synthetic-key", endpoint: "http://127.0.0.1:1/v1" },
+      reviewers: [{
+        name: "ts-mixed",
+        backend: "typesafe",
+        rulesFile,
+        tools: ["feishu_send_message"],
+        trigger: "before",
+        failurePolicy,
+      }],
+    }));
+
+    // rule_1 ([confirm]) 命中，但 rule_2 ([block]) 缺失答案（unresolved）。
+    globalThis.fetch = (async () => new Response(JSON.stringify({
+      answers: { rule_1: { type: "noul", noul: 0.95 } },
+    }), { status: 200 })) as typeof fetch;
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: (_type: string, data: unknown) => audits.push(data as { toolName: string; audit: { status: string; blockedByFailurePolicy?: boolean } }),
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const confirmPayloads: ToolConfirmPayloadV1[] = [];
+    const context = {
+      cwd: agentDir,
+      mode: "rpc" as const,
+      hasUI: true,
+      ui: {
+        confirm: async (title: string) => {
+          confirmPayloads.push(JSON.parse(title.slice(PI_TOOL_CONFIRM_V1_PREFIX.length)) as ToolConfirmPayloadV1);
+          return true;
+        },
+        notify: () => undefined,
+      },
+    };
+
+    // 1. failurePolicy="block": 必须升级为直接阻断且标记 blockedByFailurePolicy=true，不弹窗。
+    await writeConfig("block");
+    const blocked = await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "unres-block-1",
+      input: { chat_id: "oc_same", text: "hi" },
+    }, context) as { block?: boolean; reason?: string };
+    assert.equal(blocked.block, true);
+    assert.equal(confirmPayloads.length, 0);
+    assert.equal(audits.at(-1)?.audit.blockedByFailurePolicy, true);
+    const card = buildSupervisorAuditLines("feishu_send_message", audits.at(-1)!.audit, true);
+    assert.match(card?.lines[0] ?? "", /审查失败·已拦截/);
+
+    // 2. failurePolicy="confirm": 保持 confirm 但强制 degradedFromFailure=true，连续两次同目标均弹卡不缓存。
+    await writeConfig("confirm");
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "unres-confirm-1",
+      input: { chat_id: "oc_same", text: "1" },
+    }, context);
+    await handlers.get("tool_call")?.({
+      toolName: "feishu_send_message",
+      toolCallId: "unres-confirm-2",
+      input: { chat_id: "oc_same", text: "2" },
+    }, context);
+    assert.equal(confirmPayloads.length, 2);
+    assert.equal(confirmPayloads[0]?.degradedFromFailure, true);
+    assert.equal(confirmPayloads[1]?.degradedFromFailure, true);
+  } finally {
+    globalThis.fetch = previousFetch;
+    await handlers.get("session_shutdown")?.();
+    await rm(agentDir, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousBridgeConfigDir === undefined) delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+    else process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR = previousBridgeConfigDir;
+  }
+});
+
+test("piSupervisorExtension 真实消费 BRIDGE_PI_EXTENSION_CONFIG_DIR 加载托管配置", async () => {
+  type TestHandler = (...args: unknown[]) => Promise<unknown> | unknown;
+  const { default: piSupervisorExtension } = await import("../src/index.ts");
+  const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+  const previousBridgeConfigDir = process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+  const managedRoot = await mkdtemp(join(tmpdir(), "pi-supervisor-bridge-dir-"));
+  const emptyAgentDir = await mkdtemp(join(tmpdir(), "pi-supervisor-empty-agent-"));
+  const handlers = new Map<string, TestHandler>();
+  process.env.PI_CODING_AGENT_DIR = emptyAgentDir;
+  process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR = managedRoot;
+
+  try {
+    const rulesFile = join(managedRoot, "safety.md");
+    await writeFile(rulesFile, "# Safety\n\n1. Check bash.\n");
+    const configDir = join(managedRoot, "pi-tool-supervisor");
+    await mkdir(configDir, { recursive: true });
+    await writeFile(join(configDir, "config.json"), JSON.stringify({
+      enabled: true,
+      reviewers: [{
+        name: "managed-gate",
+        model: "missing/model",
+        rulesFile,
+        tools: ["bash"],
+        trigger: "before",
+        failurePolicy: "block",
+      }],
+    }));
+
+    const pi = {
+      getAllTools: () => [],
+      registerCommand: () => undefined,
+      registerEntryRenderer: () => undefined,
+      appendEntry: () => undefined,
+      on: (event: string, handler: TestHandler) => handlers.set(event, handler),
+    } as unknown as Parameters<typeof piSupervisorExtension>[0];
+    piSupervisorExtension(pi);
+
+    const gate = await handlers.get("tool_call")?.({
+      toolName: "bash",
+      toolCallId: "bridge-cfg-1",
+      input: { command: "echo hi" },
+    }, {
+      cwd: emptyAgentDir,
+      modelRegistry: { find: () => undefined },
+    }) as { block?: boolean; reason?: string };
+
+    assert.equal(gate.block, true);
+    assert.match(gate.reason ?? "", /failurePolicy=block/);
+  } finally {
+    await handlers.get("session_shutdown")?.();
+    await rm(managedRoot, { recursive: true, force: true });
+    await rm(emptyAgentDir, { recursive: true, force: true });
+    if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    if (previousBridgeConfigDir === undefined) delete process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR;
+    else process.env.BRIDGE_PI_EXTENSION_CONFIG_DIR = previousBridgeConfigDir;
   }
 });
