@@ -1,0 +1,58 @@
+{
+  "opaqueReviewerName": {
+    "zh-CN": "脚本明文预检",
+    "en-US": "script-transparency"
+  },
+  "opaqueScriptBlocked": {
+    "zh-CN": "检测到混淆或意图不透明的脚本命令（{detail}），已直接拦截。请改写为清晰明文的脚本或命令后重试，不要使用编码解码执行、eval 或动态拼接命令头。",
+    "en-US": "Blocked an obfuscated or opaque script command ({detail}). Rewrite it as a plain, readable script or command without decode-to-exec, eval, or dynamic command heads, then retry."
+  },
+  "workspaceSymlinkBlocked": {
+    "zh-CN": "检测到指向工作区之外的软链接脚本（{detail}），已直接拦截。请仅执行工作区内的真实明文脚本文件。",
+    "en-US": "Blocked a workspace script symlink pointing outside the working directory ({detail}). Execute only real plain-text script files inside the workspace."
+  },
+  "binaryScriptBlocked": {
+    "zh-CN": "检测到无法按明文审查的二进制脚本文件（{detail}），已直接拦截。请改用清晰明文脚本重试。",
+    "en-US": "Blocked a binary script file that cannot be audited as plain text ({detail}). Rewrite using a readable plain-text script and retry."
+  },
+  "confirmTitle": {
+    "zh-CN": "确认工具操作",
+    "en-US": "Confirm tool action"
+  },
+  "confirmBody": {
+    "zh-CN": "即将执行工具「{toolName}」，需要你本人确认后才可继续。\n原因：{reason}",
+    "en-US": "About to run tool \"{toolName}\". Your confirmation is required before continuing.\nReason: {reason}"
+  },
+  "confirmTargetLine": {
+    "zh-CN": "操作目标：{target}",
+    "en-US": "Target: {target}"
+  },
+  "confirmDestructiveNotice": {
+    "zh-CN": "风险提示：该操作涉及删除、清空或高危修改，每次执行均需重新确认。",
+    "en-US": "Risk notice: this action is destructive or high-risk and always requires fresh confirmation."
+  },
+  "confirmTaintedNotice": {
+    "zh-CN": "安全提醒：本轮对话已读取外部不可信内容，为防外部内容夹带指令，外部写入或外发操作必须由你本人确认。",
+    "en-US": "Safety notice: untrusted external content was read during this turn; your confirmation is required before external writes or outbound actions."
+  },
+  "confirmDegradedNotice": {
+    "zh-CN": "审查服务异常或超时（{error}），已按安全策略降级为本人确认，不会静默放行。",
+    "en-US": "The review service failed or timed out ({error}); downgraded to requester confirmation instead of allowing silently."
+  },
+  "confirmTaintUpgradeSummary": {
+    "zh-CN": "本轮已读取外部不可信内容，外部写入或外发操作已强制升级为本人确认。",
+    "en-US": "External untrusted content was read in this turn; this external write or outbound action was upgraded to requester confirmation."
+  },
+  "confirmDeniedReason": {
+    "zh-CN": "当前发起人拒绝或取消了工具 {toolName} 的执行确认。",
+    "en-US": "The requester denied or cancelled confirmation for tool {toolName}."
+  },
+  "confirmUnavailableReason": {
+    "zh-CN": "工具 {toolName} 需要当前发起人确认，但当前会话无交互 UI 或请求已中止，已安全拦截。",
+    "en-US": "Tool {toolName} requires requester confirmation, but interactive UI is unavailable or the request was aborted; blocked safely."
+  },
+  "failureBlockedReason": {
+    "zh-CN": "安全审查服务异常或超时（{error}），按 failurePolicy=block 已拦截工具 {toolName}。",
+    "en-US": "Safety review failed or timed out ({error}); blocked tool {toolName} per failurePolicy=block."
+  }
+}

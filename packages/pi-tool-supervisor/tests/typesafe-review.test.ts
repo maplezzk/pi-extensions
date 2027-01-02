@@ -83,7 +83,7 @@ type AuditReviewer = {
 };
 
 type ReviewResult = {
-  content: Array<{ type?: string; text?: string }>;
+  content?: Array<{ type?: string; text?: string }>;
   details?: {
     fileEditReview?: {
       status?: string;
@@ -279,8 +279,8 @@ test("typesafe reviewer 命中规则时阻断，并用条款正文加行定位�
     assert.match(reviewer?.findings?.[0]?.message ?? "", /应通过抛出或记录日志报告失败/);
     assert.match(reviewer?.summary ?? "", /必须遵守 1 禁止静默吞异常=0\.96/);
     // 拒绝必须送到 Agent 的 tool result 里，而不是只留在审计卡片上。
-    assert.equal(result.content.length, 2);
-    assert.match(result.content[1]?.text ?? "", /命中代码：\/\/ ignore/);
+    assert.equal(result.content?.length, 2);
+    assert.match(result.content?.[1]?.text ?? "", /命中代码：\/\/ ignore/);
   });
 });
 
@@ -293,8 +293,8 @@ test("typesafe reviewer 未命中规则时通过，且不发第二次请求", as
     assert.equal(audit?.status, "passed");
     assert.deepEqual(audit?.reviewers?.[0]?.findings, []);
     assert.deepEqual(fixture.requests, ["noul"]);
-    // 通过的审查不注入 Agent 上下文。
-    assert.equal(result.content.length, 1);
+    // 通过的审查不注入 Agent 上下文，也不覆盖原 content。
+    assert.equal(Object.hasOwn(result, "content"), false);
   });
 });
 
@@ -310,7 +310,7 @@ test("缺少 TypeSafe API key 时审计报 failed，但不注入 Agent 也不阻
 
     assert.equal(audit?.status, "failed");
     assert.match(audit?.reviewers?.[0]?.error ?? "", /TYPESAFE_API_KEY/);
-    assert.equal(result.content.length, 1);
+    assert.equal(Object.hasOwn(result, "content"), false);
   });
 });
 
@@ -389,7 +389,7 @@ test("条款里的 [warning] 标注不再降级：定义即遵守，照样阻断
     assert.doesNotMatch(audit?.reviewers?.[0]?.findings?.[0]?.message ?? "", /\[warning\]/);
     // 阻断就要行定位，也要送到 Agent 的 tool result。
     assert.deepEqual(fixture.requests, ["noul", "choice"]);
-    assert.equal(result.content.length, 2);
+    assert.equal(result.content?.length, 2);
   });
 });
 

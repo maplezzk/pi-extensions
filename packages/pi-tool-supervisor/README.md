@@ -9,12 +9,17 @@ An edit tool can complete successfully while the resulting file still violates l
 ## How it works
 
 - Each reviewer selects `tools`, a `trigger`, and optionally a local `condition` module: omitted fields default to `edit`/`write` + `after`, and `"*"` matches every built-in or custom tool.
-- Before reviewers inspect the proposed input and an explicit rejection blocks the native Pi tool call; model failures remain fail-open without injecting errors into the Agent's tool result, while the audit card keeps the failed status. Condition module failures block the before call.
+- Before reviewers inspect the proposed input with three-state verdicts (`passed`, `confirm`, `rejected`): explicit rejections block the call for revision, `confirm` pauses on `ctx.ui.confirm` for requester confirmation (blocking on denial, abort, or missing UI), and `failurePolicy` controls whether review timeouts/errors stay `fail-open` (legacy default), downgrade to `confirm`, or `block`. Condition module failures block the before call.
+- Before-stage `bash` reviews run deterministic static + `unbash` AST script transparency checks before calling any model: decode-to-exec (`base64`/`xxd`/`openssl`), `eval`, dynamic `exec`/`eval`/`Function`, escaped or dynamic command heads, and symlinks escaping `cwd` are blocked immediately with zero popups and zero model requests so the model rewrites a plain script.
+- Before reviews attach turn safety context: the requester's own turn intent (with leading host context brackets and `<forwarded_messages>` stripped), plain-text workspace scripts invoked by `bash` (marking files newly written in the turn), and whether untrusted external inputs were read earlier in the turn (`taintedByExternalRead`).
+- With `enforceTaintConfirm: true`, any external write or outbound action after an external read in the same turn is upgraded to requester confirmation even when the model returns `passed`. Approving a routine action caches bounded same-turn approval only for `(turn, toolName, concreteTarget, "routine")` when not degraded from a review failure; switching targets, destructive actions, failure-degraded prompts, or starting a new turn always prompts again.
+- In `rpc` mode, `ctx.ui.confirm(title, message)` carries a `BRIDGE_PI_TOOL_CONFIRM_V1:<JSON>` metadata prefix on `title` (exported as `PI_TOOL_CONFIRM_V1_PREFIX` and `ToolConfirmPayloadV1`) and plain-language explanation in `message`; TUI mode uses plain text for both.
 - Captures the file state before `edit` / `write` and the actual file state after the tool result.
 - Sends the real-line-numbered post-edit file with the diff; files above `maxFileContextChars` use bounded excerpts around the first and last changed lines.
 - Supports multiple reviewers running in parallel, each with its own model and one or more rule files.
 - Reads optional front matter from rule files for `enabled`, `filePatterns`, `complexity`, and `consumers`.
-- Returns `passed`, `rejected`, `failed`, or `skipped` status with summaries, findings, rule groups, and durations.
+- Returns `passed`, `confirm`, `rejected`, `failed`, or `skipped` status with summaries, findings, rule groups, and durations.
+- Preserves native `tool_result` `structuredContent` by omitting `content` from the extension return object whenever no rejection diagnostic was appended.
 - Treats a reviewer verdict as binding only when it is self-consistent: `passed: false` without any finding is downgraded to passed and annotated, so a self-contradicting reviewer cannot block an edit with nothing to fix.
 - Passes native tool results through unchanged; it does not truncate or write tool output to temporary files. Output control belongs to Pi or other extensions.
 - Re-reads the configuration for every tool call, so configuration changes apply to the next matching operation.
@@ -204,7 +209,7 @@ It opens a settings panel: the top level holds the master switch, timeout, file-
 
 ## Configuration
 
-The default configuration path is:
+The default configuration path is (or `<BRIDGE_PI_EXTENSION_CONFIG_DIR>/pi-tool-supervisor/config.json` when `BRIDGE_PI_EXTENSION_CONFIG_DIR` is set):
 
 ```text
 ~/.pi/agent/extensions/pi-tool-supervisor/config.json
@@ -261,7 +266,10 @@ Each reviewer must have a `provider/model` reference for the `model` backend, or
 | `backend` | `model` (default), `typesafe`, or `cloudflare`. Selects the review engine. |
 | `typesafeModel` | TypeSafe model name used by the `typesafe` backend. Defaults to `jev-latest`. |
 | `condition` | Optional local TypeScript/ESM module path. Its default export receives the native Pi tool event, `ExtensionContext`, and `ToolConditionHelpers`; returning `false` skips this reviewer without a model call. |
-| `reviewers` | Reviewer name, model, rule files, `tools`, `trigger`, and optional condition module. Missing lifecycle fields keep the legacy `edit`/`write` + `after` behavior. |
+| `verdictAction` | `before` reviewer default action on hit: `block` (default) or `confirm` (pause for requester confirmation). Individual numbered rule clauses may override with a leading `[confirm]` or `[block]` tag. |
+| `failurePolicy` | `before` reviewer fallback on timeout, provider error, missing credentials, unanswered judgments, or rule load errors: `fail-open` (default), `confirm` (downgrade to requester confirmation, never cached), or `block`. |
+| `enforceTaintConfirm` | Boolean (`false` by default) for `before` reviewers. When `true`, after untrusted external content is read in the current turn, external writes/outbound actions are upgraded to `confirm` even if the model returns `passed`. |
+| `reviewers` | Reviewer name, model, rule files, `tools`, `trigger`, optional `verdictAction`/`failurePolicy`/`enforceTaintConfirm`, and optional condition module. Missing lifecycle fields keep the legacy `edit`/`write` + `after` behavior. |
 
 Rule-file front matter can scope a rule to particular files or consumers:
 

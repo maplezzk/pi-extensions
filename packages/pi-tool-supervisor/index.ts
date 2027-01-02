@@ -1,4 +1,8 @@
 export { default } from "./src/index.ts";
+export {
+  PI_TOOL_CONFIRM_V1_PREFIX,
+  type ToolConfirmPayloadV1,
+} from "./src/turn-context.ts";
 export type {
   ToolCondition,
   ToolConditionEvent,

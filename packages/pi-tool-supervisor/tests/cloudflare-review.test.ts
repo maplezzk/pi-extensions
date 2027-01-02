@@ -14,7 +14,7 @@ const TOKEN = "synthetic-cloudflare-token";
 type Handler = (...args: any[]) => any;
 type Question = { type: string; criteria?: Record<string, string>; instructions: string };
 type RequestBody = { model: string; questions: Record<string, Question>; state: unknown };
-type ToolResult = { content: unknown[]; isError: boolean; details: { marker: string; fileEditReview: FileEditReviewAudit } };
+type ToolResult = { content?: unknown[]; isError: boolean; details: { marker: string; fileEditReview: FileEditReviewAudit } };
 
 type FixtureOptions = {
   rules?: number; noul?: number; hitOnly?: string; model?: "clef" | "clef-flash"; trigger?: "before" | "after";
@@ -120,7 +120,7 @@ test("unmatched rules pass and preserve the native result content", async (t) =>
   const f = await fixture(t);
   const { result } = await f.runWrite();
   assert.equal(result!.details.fileEditReview.status, "passed");
-  assert.deepEqual(result!.content, [{ type: "text", text: "Wrote file" }]);
+  assert.equal(Object.hasOwn(result!, "content"), false);
   assert.equal(f.requests.length, 1);
 });
 
@@ -149,7 +149,7 @@ for (const [name, status, body] of [
     assert.ok(!gate?.block);
     assert.equal(result!.details.fileEditReview.status, "failed");
     assert.equal(result!.details.fileEditReview.reviewers[0].model, "cloudflare/clef-flash");
-    assert.equal(result!.content.length, 1);
+    assert.equal(Object.hasOwn(result!, "content"), false);
     assert.ok(!JSON.stringify(result).includes(TOKEN));
     assert.equal(f.requests.length, 1);
   });
@@ -174,7 +174,7 @@ test("parent cancellation during judgment stops later batches and localization",
   const { result } = await f.runWrite();
   assert.equal(result!.details.fileEditReview.reviewers[0].status, "skipped");
   assert.equal(f.requests.length, 1);
-  assert.equal(result!.content.length, 1);
+  assert.equal(Object.hasOwn(result!, "content"), false);
 });
 
 test("judgment and localization share a reviewer deadline", async (t) => {

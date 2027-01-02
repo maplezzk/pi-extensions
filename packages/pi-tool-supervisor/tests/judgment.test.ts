@@ -12,9 +12,16 @@ import {
   MAX_LOCALIZATION_CANDIDATES,
   readJudgmentVerdicts,
   readLocatedLines,
+  summarizeJudgmentOutcome,
   type RuleJudgment,
 } from "../src/judgment.ts";
-import { loadReviewRules, type FileEditReviewRule } from "../src/review-utils.ts";
+import {
+  getOverallReviewStatus,
+  getPiSupervisorConfigPath,
+  loadReviewRules,
+  parseReviewResponse,
+  type FileEditReviewRule,
+} from "../src/review-utils.ts";
 
 process.env.PI_EXTENSIONS_LOCALE = "zh-CN";
 
@@ -295,4 +302,92 @@ test("命中的条款各产生一条 finding，规则名和行号都独立", asy
 test("未命中的条款不产生 finding", async () => {
   const judgment = await compileOne("## 检查项\n\n1. **禁止 any**：不要用 any。\n");
   assert.deepEqual(buildJudgmentFindings([{ judgment, noul: 0.1, hit: false }], new Map()), []);
+});
+
+test("条款 [confirm] / [block] 标记与 reviewer.verdictAction 共同决定判断结果动作", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pi-tool-supervisor-confirm-clause-"));
+  const rulesPath = join(directory, "safety.md");
+  await writeFile(rulesPath, [
+    "## 安全边界",
+    "",
+    "1. [confirm] **外发确认**：向外部群聊发消息前须经发起人确认。",
+    "2. [block] **禁止越权删除**：禁止清空生产表。",
+    "3. **默认规则**：遵守审查器默认动作。",
+    "",
+  ].join("\n"));
+
+  const loaded = loadReviewRules(
+    { name: "safety", model: "provider/model", rulesFiles: [rulesPath], verdictAction: "confirm" },
+    directory,
+    1000,
+  );
+  const compiled = compileJudgments(loaded.rules);
+  assert.equal(compiled.judgments.length, 3);
+  assert.equal(compiled.judgments[0]?.action, "confirm");
+  assert.equal(compiled.judgments[1]?.action, "block");
+  assert.equal(compiled.judgments[2]?.action, "confirm");
+  assert.doesNotMatch(compiled.judgments[0]?.criterion ?? "", /^\[confirm\]/);
+  assert.doesNotMatch(compiled.judgments[1]?.criterion ?? "", /^\[block\]/);
+
+  const confirmOnly = summarizeJudgmentOutcome([
+    { judgment: compiled.judgments[0]!, noul: 0.95, hit: true },
+  ], []);
+  assert.equal(confirmOnly, "confirm");
+
+  const mixed = summarizeJudgmentOutcome([
+    { judgment: compiled.judgments[0]!, noul: 0.95, hit: true },
+    { judgment: compiled.judgments[1]!, noul: 0.92, hit: true },
+  ], []);
+  assert.equal(mixed, "rejected");
+
+  assert.equal(summarizeJudgmentOutcome([], ["unanswered"]), "failed");
+  assert.equal(summarizeJudgmentOutcome([], []), "passed");
+});
+
+test("parseReviewResponse 支持三态 verdict 并兼容旧 passed 格式", () => {
+  const confirmed = parseReviewResponse(JSON.stringify({
+    verdict: "confirm",
+    summary: "即将发消息到业务群",
+    findings: [{ ruleGroup: "外发确认", message: "请确认发送目标" }],
+    target: "oc_team_1",
+    actionKind: "routine",
+  }));
+  assert.equal(confirmed.verdict, "confirm");
+  assert.equal(confirmed.passed, false);
+  assert.equal(confirmed.target, "oc_team_1");
+  assert.equal(confirmed.actionKind, "routine");
+
+  // verdict=confirm 缺少 summary 与 findings 时保留 confirm 状态并附冲突说明。
+  const emptyConfirm = parseReviewResponse(JSON.stringify({ verdict: "confirm", findings: [] }));
+  assert.equal(emptyConfirm.verdict, "confirm");
+  assert.equal(emptyConfirm.findings[0]?.ruleGroup, "supervisor");
+
+  // 旧格式 passed: true/false 行为保持不变。
+  const legacyPass = parseReviewResponse(JSON.stringify({ passed: true, summary: "ok", findings: [] }));
+  assert.equal(legacyPass.verdict, "pass");
+  assert.equal(legacyPass.passed, true);
+});
+
+test("getOverallReviewStatus 按 rejected > confirm > failed > passed > skipped 汇总", () => {
+  assert.equal(getOverallReviewStatus([
+    { name: "a", model: "p/m", status: "confirm", durationMs: 1 },
+    { name: "b", model: "p/m", status: "failed", durationMs: 1 },
+  ]), "confirm");
+  assert.equal(getOverallReviewStatus([
+    { name: "a", model: "p/m", status: "confirm", durationMs: 1 },
+    { name: "b", model: "p/m", status: "rejected", durationMs: 1 },
+  ]), "rejected");
+});
+
+test("getPiSupervisorConfigPath 优先支持 BRIDGE_PI_EXTENSION_CONFIG_DIR", () => {
+  const customDir = join(tmpdir(), "bridge-ext-cfg");
+  const agentDir = join(tmpdir(), "pi-agent-dir");
+  assert.equal(
+    getPiSupervisorConfigPath({ BRIDGE_PI_EXTENSION_CONFIG_DIR: customDir, PI_CODING_AGENT_DIR: agentDir }),
+    join(customDir, "pi-tool-supervisor", "config.json"),
+  );
+  assert.equal(
+    getPiSupervisorConfigPath({ PI_CODING_AGENT_DIR: agentDir }),
+    join(agentDir, "extensions", "pi-tool-supervisor", "config.json"),
+  );
 });

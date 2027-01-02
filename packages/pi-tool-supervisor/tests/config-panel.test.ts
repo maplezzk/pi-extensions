@@ -85,6 +85,9 @@ function customReviewer(): FileEditReviewReviewerConfig {
 		filePatterns: ["**/*.java"],
 		tools: ["edit"],
 		trigger: "before",
+		verdictAction: "confirm",
+		failurePolicy: "confirm",
+		enforceTaintConfirm: true,
 		condition: "./conditions/java.js",
 	};
 }
@@ -337,4 +340,46 @@ test("Decisions model and connection fields round-trip and backend changes remov
   const back = applyReviewerChange(reviewer, REVIEWER_FIELD.backend, i18n.t("backendTypesafe"));
   assert.equal(back?.openaiDecisionsModel, undefined);
   assert.equal(applyRootChange(customConfig(), ROOT_FIELD.openaiDecisionsApiKeyEnv, "raw key with spaces"), undefined);
+});
+
+test("before 审查器显示安全策略行，切回默认值时清理可选键且 after 审查器不显示", () => {
+  const beforeRows = buildReviewerItems(customReviewer(), MODELS).map((row) => row.id);
+  assert.ok(beforeRows.includes(REVIEWER_FIELD.verdictAction));
+  assert.ok(beforeRows.includes(REVIEWER_FIELD.failurePolicy));
+  assert.ok(beforeRows.includes(REVIEWER_FIELD.enforceTaintConfirm));
+
+  const afterRows = buildReviewerItems(typesafeReviewer(), MODELS).map((row) => row.id);
+  assert.ok(!afterRows.includes(REVIEWER_FIELD.verdictAction));
+  assert.ok(!afterRows.includes(REVIEWER_FIELD.failurePolicy));
+  assert.ok(!afterRows.includes(REVIEWER_FIELD.enforceTaintConfirm));
+
+  const resetAction = applyReviewerChange(customReviewer(), REVIEWER_FIELD.verdictAction, i18n.t("panelVerdictBlock"));
+  assert.equal(resetAction?.verdictAction, undefined);
+  assert.ok(!Object.hasOwn(resetAction ?? {}, "verdictAction"));
+
+  const resetFailure = applyReviewerChange(customReviewer(), REVIEWER_FIELD.failurePolicy, i18n.t("panelFailureFailOpen"));
+  assert.equal(resetFailure?.failurePolicy, undefined);
+  assert.ok(!Object.hasOwn(resetFailure ?? {}, "failurePolicy"));
+
+  const blockFailure = applyReviewerChange(customReviewer(), REVIEWER_FIELD.failurePolicy, i18n.t("panelFailureBlock"));
+  assert.equal(blockFailure?.failurePolicy, "block");
+
+  const resetTaint = applyReviewerChange(customReviewer(), REVIEWER_FIELD.enforceTaintConfirm, i18n.t("panelOff"));
+  assert.equal(resetTaint?.enforceTaintConfirm, undefined);
+  assert.ok(!Object.hasOwn(resetTaint ?? {}, "enforceTaintConfirm"));
+
+  // 未显式配置新字段的 before reviewer 也能无损往返且不凭空写入默认键。
+  const minimalBefore: FileEditReviewReviewerConfig = {
+    name: "minimal-before",
+    model: "llm-proxy/LOW",
+    rulesFiles: ["rules/safety.md"],
+    enabled: true,
+    filePatterns: [],
+    tools: ["bash"],
+    trigger: "before",
+  };
+  for (const item of buildReviewerItems(minimalBefore, MODELS)) {
+    if (item.id === REVIEWER_FIELD.remove) continue;
+    assert.deepEqual(applyReviewerChange(minimalBefore, item.id, item.currentValue), minimalBefore);
+  }
 });

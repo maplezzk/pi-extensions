@@ -35,13 +35,18 @@ import { DEFAULT_OPENAI_DECISIONS_MODEL } from "./openai-decisions-client.ts";
 import { CLOUDFLARE_MODELS, DEFAULT_CLOUDFLARE_MODEL } from "./cloudflare-client.ts";
 import {
 	DEFAULT_TYPESAFE_MODEL,
+	FAILURE_POLICIES,
 	REVIEW_BACKENDS,
+	VERDICT_ACTIONS,
 	reviewerModelLabel,
 	reviewerBackend,
+	reviewerTrigger,
+	type FailurePolicy,
 	type FileEditReviewConfig,
 	type FileEditReviewReviewerConfig,
 	type ReviewBackend,
 	type ReviewTrigger,
+	type VerdictAction,
 } from "./review-utils.ts";
 
 const i18n = createTranslator(loadCatalog(new URL("../locales/index.json", import.meta.url)));
@@ -90,6 +95,12 @@ export const REVIEWER_FIELD = {
 	tools: "tools",
 	/** 触发阶段。 */
 	trigger: "trigger",
+	/** 执行前命中动作。 */
+	verdictAction: "verdictAction",
+	/** 执行前异常兜底策略。 */
+	failurePolicy: "failurePolicy",
+	/** 当轮读取外部内容后强制确认外部写。 */
+	enforceTaintConfirm: "enforceTaintConfirm",
 	/** 条件模块路径。 */
 	condition: "condition",
 	/** 文件匹配模式。 */
@@ -146,6 +157,9 @@ export const REVIEWER_CONFIG_FIELD_IDS: readonly string[] = [
 	REVIEWER_FIELD.rulesFiles,
 	REVIEWER_FIELD.tools,
 	REVIEWER_FIELD.trigger,
+	REVIEWER_FIELD.verdictAction,
+	REVIEWER_FIELD.failurePolicy,
+	REVIEWER_FIELD.enforceTaintConfirm,
 	REVIEWER_FIELD.condition,
 	REVIEWER_FIELD.filePatterns,
 	REVIEWER_FIELD.remove,
@@ -155,6 +169,10 @@ export const REVIEWER_CONFIG_FIELD_IDS: readonly string[] = [
 const BACKEND_VALUES: readonly ReviewBackend[] = REVIEW_BACKENDS;
 /** 触发阶段的候选值。 */
 const TRIGGER_VALUES: readonly ReviewTrigger[] = ["after", "before"];
+/** 执行前命中动作候选值。 */
+const VERDICT_ACTION_VALUES: readonly VerdictAction[] = VERDICT_ACTIONS;
+/** 执行前异常兜底策略候选值。 */
+const FAILURE_POLICY_VALUES: readonly FailurePolicy[] = FAILURE_POLICIES;
 /** 超时候选值（秒）。 */
 const TIMEOUT_VALUES: readonly number[] = [5, 10, 30, 60, 120, 300];
 /** 修改后文件上下文候选值（字符）。 */
@@ -196,6 +214,8 @@ interface ReviewerRow {
 	kind: ReviewerRowKind;
 	/** 只在某个 backend 下出现时填该 backend；留空表示所有 backend 都显示。 */
 	backend?: ReviewBackend;
+	/** 只在某个触发阶段下出现时填该 trigger；留空表示所有阶段都显示。 */
+	trigger?: ReviewTrigger;
 	/** 标题文案 key。 */
 	labelKey: string;
 	/** 说明文案 key。 */
@@ -226,6 +246,9 @@ const REVIEWER_ROWS: readonly ReviewerRow[] = [
 	{ id: REVIEWER_FIELD.rulesFiles, kind: "textList", labelKey: "panelLabelRulesFiles", descriptionKey: "panelDescRulesFiles" },
 	{ id: REVIEWER_FIELD.tools, kind: "textList", labelKey: "panelLabelTools", descriptionKey: "panelDescTools" },
 	{ id: REVIEWER_FIELD.trigger, kind: "choice", labelKey: "panelLabelTrigger", descriptionKey: "panelDescTrigger" },
+	{ id: REVIEWER_FIELD.verdictAction, kind: "choice", trigger: "before", labelKey: "panelLabelVerdictAction", descriptionKey: "panelDescVerdictAction" },
+	{ id: REVIEWER_FIELD.failurePolicy, kind: "choice", trigger: "before", labelKey: "panelLabelFailurePolicy", descriptionKey: "panelDescFailurePolicy" },
+	{ id: REVIEWER_FIELD.enforceTaintConfirm, kind: "toggle", trigger: "before", labelKey: "panelLabelEnforceTaintConfirm", descriptionKey: "panelDescEnforceTaintConfirm" },
 	{ id: REVIEWER_FIELD.condition, kind: "text", labelKey: "panelLabelCondition", descriptionKey: "panelDescCondition" },
 	{ id: REVIEWER_FIELD.filePatterns, kind: "textList", labelKey: "panelLabelFilePatterns", descriptionKey: "panelDescFilePatterns" },
 	{ id: REVIEWER_FIELD.remove, kind: "action", labelKey: "panelLabelRemove", descriptionKey: "panelDescRemove" },
@@ -257,6 +280,28 @@ function backendOptions(): PanelOption[] {
 function triggerOptions(): PanelOption[] {
 	return TRIGGER_VALUES.map((value) => ({
 		label: i18n.t(value === "before" ? "panelTriggerBefore" : "panelTriggerAfter"),
+		value,
+	}));
+}
+
+/** 命中动作候选项。 */
+function verdictActionOptions(): PanelOption[] {
+	return VERDICT_ACTION_VALUES.map((value) => ({
+		label: i18n.t(value === "confirm" ? "panelVerdictConfirm" : "panelVerdictBlock"),
+		value,
+	}));
+}
+
+/** 异常兜底策略候选项。 */
+function failurePolicyOptions(): PanelOption[] {
+	return FAILURE_POLICY_VALUES.map((value) => ({
+		label: i18n.t(
+			value === "confirm"
+				? "panelFailureConfirm"
+				: value === "block"
+					? "panelFailureBlock"
+					: "panelFailureFailOpen",
+		),
 		value,
 	}));
 }
@@ -337,6 +382,12 @@ function readReviewerField(reviewer: FileEditReviewReviewerConfig, id: ReviewerF
 			return reviewer.condition ?? "";
 		case REVIEWER_FIELD.trigger:
 			return reviewer.trigger ?? "after";
+		case REVIEWER_FIELD.verdictAction:
+			return reviewer.verdictAction ?? "block";
+		case REVIEWER_FIELD.failurePolicy:
+			return reviewer.failurePolicy ?? "fail-open";
+		case REVIEWER_FIELD.enforceTaintConfirm:
+			return reviewer.enforceTaintConfirm === true ? TOGGLE_ON : TOGGLE_OFF;
 		default:
 			return "";
 	}
@@ -353,7 +404,7 @@ export function displayReviewerValue(
 	reviewer: FileEditReviewReviewerConfig,
 	id: ReviewerFieldId,
 ): string {
-	if (id === REVIEWER_FIELD.enabled) {
+	if (id === REVIEWER_FIELD.enabled || id === REVIEWER_FIELD.enforceTaintConfirm) {
 		const labels = toggleLabels();
 		return readReviewerField(reviewer, id) === TOGGLE_ON ? labels.on : labels.off;
 	}
@@ -362,6 +413,12 @@ export function displayReviewerValue(
 	}
 	if (id === REVIEWER_FIELD.trigger) {
 		return optionLabelForValue(triggerOptions(), readReviewerField(reviewer, id));
+	}
+	if (id === REVIEWER_FIELD.verdictAction) {
+		return optionLabelForValue(verdictActionOptions(), readReviewerField(reviewer, id));
+	}
+	if (id === REVIEWER_FIELD.failurePolicy) {
+		return optionLabelForValue(failurePolicyOptions(), readReviewerField(reviewer, id));
 	}
 	if (id === REVIEWER_FIELD.rulesFiles) return displayListValue(reviewerRulesFiles(reviewer));
 	if (id === REVIEWER_FIELD.tools) {
@@ -470,6 +527,26 @@ export function applyReviewerChange(
 		case REVIEWER_FIELD.trigger: {
 			const trigger = optionValueFromLabel(triggerOptions(), value);
 			return trigger === undefined ? undefined : { ...next, trigger: trigger as ReviewTrigger };
+		}
+		case REVIEWER_FIELD.verdictAction: {
+			const action = optionValueFromLabel(verdictActionOptions(), value);
+			if (action !== "block" && action !== "confirm") return undefined;
+			if (action === "block") delete next.verdictAction;
+			else next.verdictAction = action;
+			return next;
+		}
+		case REVIEWER_FIELD.failurePolicy: {
+			const policy = optionValueFromLabel(failurePolicyOptions(), value);
+			if (policy !== "fail-open" && policy !== "confirm" && policy !== "block") return undefined;
+			if (policy === "fail-open") delete next.failurePolicy;
+			else next.failurePolicy = policy;
+			return next;
+		}
+		case REVIEWER_FIELD.enforceTaintConfirm: {
+			if (value !== labels.on && value !== labels.off) return undefined;
+			if (value === labels.on) next.enforceTaintConfirm = true;
+			else delete next.enforceTaintConfirm;
+			return next;
 		}
 		case REVIEWER_FIELD.condition: {
 			const condition = normalizeTextValue(value);
@@ -648,14 +725,16 @@ function actionRow(item: SettingItem): SettingItem {
 	return { ...item, values: [item.currentValue] };
 }
 
-/** 构造 reviewer 字段页的设置行；只显示当前 backend 用得到的模型字段。 */
+/** 构造 reviewer 字段页的设置行；只显示当前 backend 和触发阶段适用的字段。 */
 export function buildReviewerItems(
 	reviewer: FileEditReviewReviewerConfig,
 	models: readonly ModelRef[],
 ): SettingItem[] {
 	const backend = reviewerBackend(reviewer);
+	const trigger = reviewerTrigger(reviewer);
 	return REVIEWER_ROWS
-		.filter((row) => row.backend === undefined || row.backend === backend)
+		.filter((row) => (row.backend === undefined || row.backend === backend)
+			&& (row.trigger === undefined || row.trigger === trigger))
 		.map((row) => {
 			const label = i18n.t(row.labelKey);
 			const description = i18n.t(row.descriptionKey);
@@ -674,8 +753,12 @@ export function buildReviewerItems(
 					? backendOptions()
 					: row.id === REVIEWER_FIELD.trigger
 						? triggerOptions()
-						: row.id === REVIEWER_FIELD.cloudflareModel
-							? CLOUDFLARE_MODELS.map((value) => ({ label: value, value })) : [];
+						: row.id === REVIEWER_FIELD.verdictAction
+							? verdictActionOptions()
+							: row.id === REVIEWER_FIELD.failurePolicy
+								? failurePolicyOptions()
+								: row.id === REVIEWER_FIELD.cloudflareModel
+									? CLOUDFLARE_MODELS.map((value) => ({ label: value, value })) : [];
 				return {
 					id: row.id,
 					label,

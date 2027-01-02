@@ -48,10 +48,13 @@ import {
   REVIEW_BACKENDS,
   reviewerAppliesToFile,
   reviewerBackend,
+  reviewerEnforceTaintConfirm,
+  reviewerFailurePolicy,
   reviewerIsEditorLocal,
   reviewerMatchesTool,
   reviewerModelLabel,
   reviewerTrigger,
+  reviewerVerdictAction,
   safeSerialize,
   type CurrentFileContext,
   type FileEditReviewAudit,
@@ -59,6 +62,7 @@ import {
   type FileEditReviewReviewerConfig,
   type FileEditReviewResult,
   type FileEditReviewRule,
+  type PromptReferencedScript,
   type ReviewBackend,
   type ReviewTrigger,
 } from "./review-utils.ts";
@@ -75,12 +79,26 @@ import {
   MAX_LOCALIZATION_CANDIDATES,
   readJudgmentVerdicts,
   readLocatedLines,
+  summarizeJudgmentOutcome,
   type JudgmentState,
   type LocatedLine,
   type RuleJudgment,
 } from "./judgment.ts";
+import {
+  extractReferencedWorkspaceScripts,
+  inspectBashTransparency,
+} from "./script-transparency.ts";
+import {
+  buildToolConfirmPrompt,
+  classifyToolActionSafety,
+  TurnSafetyState,
+  type ToolActionKind,
+  type ToolConfirmPayloadV1,
+  type ToolSafetyClassification,
+} from "./turn-context.ts";
 
 const i18n = createTranslator(loadCatalog(new URL("../locales/index.json", import.meta.url)));
+const safetyI18n = createTranslator(loadCatalog(new URL("../locales/safety.json", import.meta.url)));
 /** 本扩展的提示标签；短且唯一，便于在会话里定位来源。 */
 const NOTICE_TAG = "supervisor";
 /** 提示标签颜色：所有扩展统一用弱化色，来源靠 tag 文本区分，不靠颜色。 */
@@ -93,9 +111,11 @@ const MILLISECONDS_PER_SECOND = 1000;
 const REVIEW_MAX_TOKENS = 1200;
 const MAX_REVIEW_PAYLOAD_CHARS = 10_000;
 const REJECTED_STATUS = "rejected" as const;
+const CONFIRM_STATUS = "confirm" as const;
 const SKIPPED_STATUS = "skipped" as const;
 const EDIT_TOOL = "edit";
 const WRITE_TOOL = "write";
+const BASH_TOOL = "bash";
 const ALL_TOOLS = "*";
 const DEFAULT_REVIEW_TOOLS = [EDIT_TOOL, WRITE_TOOL];
 /** `REVIEW_BACKENDS` 里的 TypeSafe 取值；用常量避免散落的字面量比较。 */
@@ -128,6 +148,7 @@ type FileSnapshot = {
 type PendingFileReviewCall = {
   toolName: string;
   params: Record<string, unknown>;
+  safety: ToolSafetyClassification;
   loaded: ReturnType<typeof loadFileEditReviewConfig>;
   snapshot?: FileSnapshot;
   fallbackDiff: string;
@@ -311,11 +332,20 @@ interface RunReviewerOptions {
   beforeContent?: string;
   /** 修改后的文件内容；判断引擎的行定位使用。 */
   afterContent?: string;
+  /** 当轮剥离宿主块后的用户本人原话（仅 before 安全审查传入）。 */
+  userRequest?: string;
+  /** 当轮是否已读取外部不可信输入（仅 before 安全审查传入）。 */
+  taintedByExternalRead?: boolean;
+  /** 当轮 bash 命令引用的工作区脚本正文（仅 before 安全审查传入）。 */
+  referencedScripts?: readonly PromptReferencedScript[];
 }
 
-/** Executes one reviewer with parent cancellation and timeout fail-open behavior. */
+/** Executes one reviewer with parent cancellation and timeout handling. */
 async function reviewWithModel(options: RunReviewerOptions): Promise<FileEditReviewResult> {
-  const { context, config, reviewer, rules, toolName, filePath, diff, currentFileContext, trigger = AFTER_TRIGGER } = options;
+  const {
+    context, config, reviewer, rules, toolName, filePath, diff,
+    currentFileContext, trigger = AFTER_TRIGGER, userRequest, taintedByExternalRead, referencedScripts,
+  } = options;
   const startedAt = performance.now();
   const base = {
     name: reviewer.name,
@@ -362,7 +392,21 @@ async function reviewWithModel(options: RunReviewerOptions): Promise<FileEditRev
       {
         messages: [{
           role: "user",
-          content: [{ type: "text", text: buildMergedReviewPrompt({ toolName, filePath, diff, currentFileContext, rules, trigger }) }],
+          content: [{
+            type: "text",
+            text: buildMergedReviewPrompt({
+              toolName,
+              filePath,
+              diff,
+              currentFileContext,
+              rules,
+              trigger,
+              ...(userRequest ? { userRequest } : {}),
+              ...(trigger === BEFORE_TRIGGER && taintedByExternalRead !== undefined ? { taintedByExternalRead } : {}),
+              ...(referencedScripts && referencedScripts.length > 0 ? { referencedScripts } : {}),
+              ...(trigger === BEFORE_TRIGGER ? { allowConfirmVerdict: true } : {}),
+            }),
+          }],
           timestamp: Date.now(),
         }],
       },
@@ -380,12 +424,21 @@ async function reviewWithModel(options: RunReviewerOptions): Promise<FileEditRev
       .map((content) => content.text)
       .join("\n");
     const parsed = parseReviewResponse(text);
+    const status = parsed.verdict === "confirm" && trigger === BEFORE_TRIGGER
+      ? CONFIRM_STATUS
+      : parsed.passed
+        ? "passed"
+        : trigger === BEFORE_TRIGGER && reviewerVerdictAction(reviewer) === "confirm"
+          ? CONFIRM_STATUS
+          : REJECTED_STATUS;
     return {
       ...base,
-      status: parsed.passed ? "passed" : "rejected",
+      status,
       summary: parsed.summary,
       findings: parsed.findings,
       durationMs: Math.round(performance.now() - startedAt),
+      ...(parsed.target ? { target: parsed.target } : {}),
+      ...(parsed.actionKind ? { actionKind: parsed.actionKind } : {}),
     };
   } catch (error) {
     if (context.signal?.aborted) return createAbortedResult();
@@ -422,6 +475,7 @@ async function reviewWithJudgments(options: RunReviewerOptions): Promise<FileEdi
   const {
     context, config, reviewer, rules, toolName, filePath, diff,
     currentFileContext, trigger = AFTER_TRIGGER, beforeContent, afterContent,
+    userRequest, taintedByExternalRead, referencedScripts,
   } = options;
   const startedAt = performance.now();
   const base = {
@@ -469,6 +523,20 @@ async function reviewWithJudgments(options: RunReviewerOptions): Promise<FileEdi
     ...(currentFileContext
       ? { current_file: currentFileContext.content, current_file_truncated: currentFileContext.truncated }
       : {}),
+    ...(userRequest ? { user_request: userRequest } : {}),
+    ...(trigger === BEFORE_TRIGGER && taintedByExternalRead !== undefined
+      ? { tainted_by_external_read: taintedByExternalRead }
+      : {}),
+    ...(referencedScripts && referencedScripts.length > 0
+      ? {
+        referenced_scripts: referencedScripts.map((script) => ({
+          path: script.relativePath,
+          newly_written_in_turn: script.newlyWrittenInTurn,
+          truncated: script.truncated,
+          content: script.content,
+        })),
+      }
+      : {}),
   };
 
   let answers: Record<string, { type?: string; noul?: number }>;
@@ -515,11 +583,18 @@ async function reviewWithJudgments(options: RunReviewerOptions): Promise<FileEdi
       })]
       : []),
   ];
-  const status = hits.length > 0 ? "rejected" : unresolved.length > 0 ? "failed" : "passed";
+  const rawStatus = summarizeJudgmentOutcome(hits, unresolved);
+  const status = trigger === BEFORE_TRIGGER
+    ? rawStatus
+    : rawStatus === CONFIRM_STATUS
+      ? REJECTED_STATUS
+      : rawStatus;
   const hitDetails = hits.map((verdict) => `${verdict.judgment.ruleName}=${verdict.noul.toFixed(2)}`).join(", ");
-  const summary = status === "rejected"
+  const summary = status === REJECTED_STATUS
     ? i18n.t("rejectedSummary", { count: hits.length, details: hitDetails })
-    : i18n.t("passedSummary");
+    : status === CONFIRM_STATUS
+      ? i18n.t("confirmedSummary", { count: hits.length, details: hitDetails })
+      : i18n.t("passedSummary");
   const result: FileEditReviewResult = {
     ...base,
     status,
@@ -752,7 +827,7 @@ async function reviewToolResult(options: {
   );
   const audit: FileEditReviewAudit = {
     ...auditBase,
-    status: getOverallReviewStatus(reviewResults),
+    status: getOverallReviewStatus([...beforeReviewers, ...reviewResults]),
     trigger: AFTER_TRIGGER,
     reviewers: [...beforeReviewers, ...reviewResults],
     durationMs: Math.round(performance.now() - startedAt),
@@ -769,19 +844,151 @@ async function reviewToolResult(options: {
   };
 }
 
-/** Executes matching before reviewers and returns the visible audit used for blocking. */
+/** Builds a rejected before-audit for deterministic script transparency or symlink blocks. */
+function buildOpaqueScriptRejectionAudit(options: {
+  toolName: string;
+  filePath?: string;
+  message: string;
+  durationMs: number;
+  warnings: string[];
+}): FileEditReviewAudit {
+  const reviewerName = safetyI18n.t("opaqueReviewerName");
+  return {
+    status: REJECTED_STATUS,
+    filePath: options.filePath,
+    toolName: options.toolName,
+    trigger: BEFORE_TRIGGER,
+    reviewers: [{
+      name: reviewerName,
+      model: "static-ast",
+      status: REJECTED_STATUS,
+      summary: options.message,
+      findings: [{ ruleGroup: reviewerName, message: options.message }],
+      durationMs: options.durationMs,
+    }],
+    durationMs: options.durationMs,
+    warnings: options.warnings,
+  };
+}
+
+/** Applies before-stage failurePolicy (fail-closed) and external-read taint confirmation upgrades. */
+function applyBeforeSafetyPolicies(options: {
+  result: FileEditReviewResult;
+  reviewer: FileEditReviewReviewerConfig;
+  toolName: string;
+  safety: ToolSafetyClassification;
+  taintedByExternalRead: boolean;
+}): FileEditReviewResult {
+  const { result, reviewer, toolName, safety, taintedByExternalRead } = options;
+  if (result.status === SKIPPED_STATUS || result.status === REJECTED_STATUS) return result;
+  if (result.status === "failed") {
+    const policy = reviewerFailurePolicy(reviewer);
+    if (policy === "confirm") {
+      const summary = safetyI18n.t("confirmDegradedNotice", { error: result.error ?? "unknown error" });
+      const target = result.target ?? safety.concreteTarget;
+      return {
+        ...result,
+        status: CONFIRM_STATUS,
+        summary,
+        degradedFromFailure: true,
+        actionKind: result.actionKind ?? safety.actionKind,
+        ...(target ? { target } : {}),
+      };
+    }
+    if (policy === "block") {
+      const reason = safetyI18n.t("failureBlockedReason", {
+        toolName,
+        error: result.error ?? "unknown error",
+      });
+      return {
+        ...result,
+        status: REJECTED_STATUS,
+        blockedByFailurePolicy: true,
+        summary: reason,
+        findings: [...(result.findings ?? []), { ruleGroup: reviewer.name, message: reason }],
+      };
+    }
+    return result;
+  }
+  if (
+    result.status === "passed" &&
+    reviewerEnforceTaintConfirm(reviewer) &&
+    taintedByExternalRead &&
+    safety.isExternalWrite
+  ) {
+    const target = result.target ?? safety.concreteTarget;
+    return {
+      ...result,
+      status: CONFIRM_STATUS,
+      summary: safetyI18n.t("confirmTaintUpgradeSummary"),
+      actionKind: result.actionKind ?? safety.actionKind,
+      ...(target ? { target } : {}),
+    };
+  }
+  if (result.status === CONFIRM_STATUS) {
+    const target = result.target ?? safety.concreteTarget;
+    return {
+      ...result,
+      actionKind: result.actionKind ?? safety.actionKind,
+      ...(target ? { target } : {}),
+    };
+  }
+  return result;
+}
+
+/** Executes matching before reviewers and returns the visible audit used for blocking or confirmation. */
 async function runBeforeReview(options: {
   context: FileReviewExecutionContext;
   loaded: ReturnType<typeof loadFileEditReviewConfig>;
+  turnSafety: TurnSafetyState;
+  safety: ToolSafetyClassification;
   filePath?: string;
   fallbackDiff: string;
 }): Promise<FileEditReviewAudit | undefined> {
-  const { context, loaded, filePath, fallbackDiff } = options;
+  const { context, loaded, turnSafety, safety, filePath, fallbackDiff } = options;
   const configuredReviewers = loaded.config.reviewers.filter((reviewer) =>
     reviewer.enabled !== false && reviewerTrigger(reviewer) === BEFORE_TRIGGER && reviewerMatchesTool(reviewer, context.toolName),
   );
   if (configuredReviewers.length === 0) return undefined;
   const startedAt = performance.now();
+
+  let referencedScripts: PromptReferencedScript[] = [];
+  if (context.toolName === BASH_TOOL && typeof context.params.command === "string") {
+    const commandText = context.params.command;
+    const transparency = inspectBashTransparency(commandText);
+    if (!transparency.transparent) {
+      return buildOpaqueScriptRejectionAudit({
+        toolName: context.toolName,
+        filePath,
+        message: safetyI18n.t("opaqueScriptBlocked", {
+          detail: transparency.detail ?? transparency.code ?? "opaque-script",
+        }),
+        durationMs: Math.round(performance.now() - startedAt),
+        warnings: withReviewAbortedWarning([...loaded.warnings], context.signal),
+      });
+    }
+    const extracted = extractReferencedWorkspaceScripts({
+      command: commandText,
+      cwd: context.ctx.cwd,
+      newlyWrittenPaths: turnSafety.getNewlyWrittenPaths(),
+    });
+    if (extracted.blocked) {
+      const key = extracted.blocked.code === "workspace-symlink-escape"
+        ? "workspaceSymlinkBlocked"
+        : extracted.blocked.code === "binary-script"
+          ? "binaryScriptBlocked"
+          : "opaqueScriptBlocked";
+      return buildOpaqueScriptRejectionAudit({
+        toolName: context.toolName,
+        filePath,
+        message: safetyI18n.t(key, { detail: extracted.blocked.detail }),
+        durationMs: Math.round(performance.now() - startedAt),
+        warnings: withReviewAbortedWarning([...loaded.warnings], context.signal),
+      });
+    }
+    referencedScripts = extracted.scripts;
+  }
+
   const conditionSelection = await selectReviewersByCondition({
     reviewers: configuredReviewers,
     event: context.event,
@@ -807,6 +1014,8 @@ async function runBeforeReview(options: {
     ? { text: buildFileEditReviewDiff(selectedFilePath, undefined, typeof context.params.content === "string" ? context.params.content : undefined, fallbackDiff) }
     : safeSerialize(context.params, MAX_REVIEW_PAYLOAD_CHARS);
   const warnings = [...loaded.warnings];
+  const userRequest = turnSafety.getUserRequest() || undefined;
+  const taintedByExternalRead = turnSafety.isTaintedByExternalRead();
   // 逐个 reviewer 并发执行，但保持 results 的顺序与配置顺序一致。
   const perReviewer = await Promise.all(reviewers.map(async (reviewer) => {
     const loadedRules = loadReviewRules(reviewer, context.ctx.cwd, loaded.config.maxRuleLines);
@@ -816,9 +1025,9 @@ async function runBeforeReview(options: {
         ? reviewerAppliesToFile(rule.reviewer, selectedFilePath)
         : (rule.reviewer.filePatterns ?? []).length === 0;
     });
-    const produced: FileEditReviewResult[] = [...loadedRules.errors];
+    const rawProduced: FileEditReviewResult[] = [...loadedRules.errors];
     if (rules.length > 0 && serializedPayload.error) {
-      produced.push({
+      rawProduced.push({
         name: reviewer.name,
         model: reviewerModelLabel(reviewer),
         status: "failed",
@@ -826,7 +1035,7 @@ async function runBeforeReview(options: {
         error: serializedPayload.error,
       });
     } else if (rules.length > 0) {
-      produced.push(await runReviewer({
+      rawProduced.push(await runReviewer({
         context,
         config: loaded.config,
         reviewer,
@@ -837,9 +1046,12 @@ async function runBeforeReview(options: {
         trigger: BEFORE_TRIGGER,
         // before 阶段只有 write 拿得到修改后的文件内容，edit 没有新文件可定位。
         afterContent: typeof context.params.content === "string" ? context.params.content : undefined,
+        userRequest,
+        taintedByExternalRead,
+        referencedScripts,
       }));
     } else if (loadedRules.errors.length === 0) {
-      produced.push({
+      rawProduced.push({
         name: reviewer.name,
         model: reviewerModelLabel(reviewer),
         status: "skipped",
@@ -847,6 +1059,13 @@ async function runBeforeReview(options: {
         error: i18n.t("noApplicableRules"),
       });
     }
+    const produced = rawProduced.map((result) => applyBeforeSafetyPolicies({
+      result,
+      reviewer,
+      toolName: context.toolName,
+      safety,
+      taintedByExternalRead,
+    }));
     return {
       produced,
       reviewerWarnings: [
@@ -859,17 +1078,34 @@ async function runBeforeReview(options: {
     results.push(...entry.produced);
     warnings.push(...entry.reviewerWarnings);
   }
-  return { status: getOverallReviewStatus(results), filePath, toolName: context.toolName, trigger: BEFORE_TRIGGER, reviewers: results, durationMs: Math.round(performance.now() - startedAt), warnings: withReviewAbortedWarning(warnings, context.signal) };
+  const blockedByFailurePolicy = results.some((result) => result.blockedByFailurePolicy === true);
+  return {
+    status: getOverallReviewStatus(results),
+    filePath,
+    toolName: context.toolName,
+    trigger: BEFORE_TRIGGER,
+    reviewers: results,
+    durationMs: Math.round(performance.now() - startedAt),
+    warnings: withReviewAbortedWarning(warnings, context.signal),
+    ...(blockedByFailurePolicy ? { blockedByFailurePolicy: true } : {}),
+  };
 }
 
 /** Prepares snapshots, before audits, and after reviewer state for one tool call. */
 async function prepareFileReviewCall(
   context: FileReviewExecutionContext,
+  turnSafety: TurnSafetyState,
 ): Promise<PendingFileReviewCall> {
   const loaded = loadFileEditReviewConfig();
+  const safety = classifyToolActionSafety({
+    toolName: context.toolName,
+    params: context.params,
+    cwd: context.ctx.cwd,
+  });
   const pending: PendingFileReviewCall = {
     toolName: context.toolName,
     params: { ...context.params },
+    safety,
     loaded,
     fallbackDiff: "",
     afterReviewers: [],
@@ -894,7 +1130,14 @@ async function prepareFileReviewCall(
   pending.afterReviewers = loaded.config.reviewers.filter((reviewer) =>
     reviewer.enabled !== false && reviewerTrigger(reviewer) === AFTER_TRIGGER && reviewerMatchesTool(reviewer, context.toolName),
   );
-  pending.beforeAudit = await runBeforeReview({ context, loaded, filePath, fallbackDiff: pending.fallbackDiff });
+  pending.beforeAudit = await runBeforeReview({
+    context,
+    loaded,
+    turnSafety,
+    safety,
+    filePath,
+    fallbackDiff: pending.fallbackDiff,
+  });
   return pending;
 }
 
@@ -1120,12 +1363,131 @@ function registerReviewConfigCommand(pi: ExtensionAPI): void {
   }
 }
 
+/** Marks pending confirm entries as rejected when confirmation is denied or unavailable. */
+function markConfirmAuditRejected(
+  audit: FileEditReviewAudit,
+  reason: string,
+  degradedFromFailure: boolean,
+): void {
+  audit.status = REJECTED_STATUS;
+  if (degradedFromFailure) audit.blockedByFailurePolicy = true;
+  for (const reviewer of audit.reviewers) {
+    if (reviewer.status === CONFIRM_STATUS) {
+      reviewer.status = REJECTED_STATUS;
+      reviewer.summary = reason;
+      if (degradedFromFailure) reviewer.blockedByFailurePolicy = true;
+    }
+  }
+}
+
+/** Handles requester confirmation for before-review confirm verdicts with bounded same-turn caching. */
+async function requestToolConfirmation(options: {
+  pi: ExtensionAPI;
+  toolCallId: string;
+  toolName: string;
+  ctx: ExtensionContext;
+  pending: PendingFileReviewCall;
+  turnSafety: TurnSafetyState;
+}): Promise<{ block: true; reason: string } | undefined> {
+  const { pi, toolCallId, toolName, ctx, pending, turnSafety } = options;
+  const audit = pending.beforeAudit;
+  if (!audit || audit.status !== CONFIRM_STATUS) return undefined;
+
+  const confirmReviewers = audit.reviewers.filter((reviewer) => reviewer.status === CONFIRM_STATUS);
+  const degradedFromFailure = confirmReviewers.some((reviewer) => reviewer.degradedFromFailure === true);
+  const actionKind: ToolActionKind = confirmReviewers.some((reviewer) => reviewer.actionKind === "destructive")
+    || pending.safety.actionKind === "destructive"
+    ? "destructive"
+    : "routine";
+  const target = confirmReviewers.map((reviewer) => reviewer.target).find((value): value is string => Boolean(value?.trim()))
+    ?? pending.safety.concreteTarget;
+  const taintedByExternalRead = turnSafety.isTaintedByExternalRead();
+
+  if (turnSafety.hasBoundedApproval({ toolName, target, actionKind, degradedFromFailure })) {
+    return undefined;
+  }
+
+  if (!ctx.hasUI || !ctx.ui?.confirm || ctx.signal?.aborted) {
+    const reason = safetyI18n.t("confirmUnavailableReason", { toolName });
+    markConfirmAuditRejected(audit, reason, degradedFromFailure);
+    notify(ctx, reason, "error");
+    appendSupervisorFallbackAudit(pi, toolName, { fileEditReview: audit });
+    return { block: true, reason };
+  }
+
+  const summaries = confirmReviewers
+    .map((reviewer) => reviewer.summary?.trim())
+    .filter((value): value is string => Boolean(value));
+  const findingMessages = confirmReviewers
+    .flatMap((reviewer) => reviewer.findings ?? [])
+    .map((finding) => finding.message.trim())
+    .filter(Boolean);
+  const summary = summaries[0] ?? findingMessages[0] ?? safetyI18n.t("confirmTitle");
+  const reason = [...new Set([...summaries, ...findingMessages])].join("；") || summary;
+
+  const payload: ToolConfirmPayloadV1 = {
+    version: 1,
+    toolCallId,
+    toolName,
+    target: target ?? null,
+    actionKind,
+    summary,
+    reason,
+    taintedByExternalRead,
+    degradedFromFailure,
+  };
+  const bodyLines = [safetyI18n.t("confirmBody", { toolName, reason })];
+  if (target) bodyLines.push(safetyI18n.t("confirmTargetLine", { target }));
+  if (actionKind === "destructive") bodyLines.push(safetyI18n.t("confirmDestructiveNotice"));
+  if (taintedByExternalRead) bodyLines.push(safetyI18n.t("confirmTaintedNotice"));
+  if (degradedFromFailure) {
+    const degradedError = confirmReviewers.find((reviewer) => reviewer.degradedFromFailure)?.error ?? "unknown error";
+    const degradedLine = safetyI18n.t("confirmDegradedNotice", { error: degradedError });
+    if (!reason.includes(degradedLine)) bodyLines.push(degradedLine);
+  }
+
+  const prompt = buildToolConfirmPrompt(ctx.mode, payload, {
+    title: safetyI18n.t("confirmTitle"),
+    body: bodyLines.join("\n"),
+  });
+
+  let approved = false;
+  try {
+    approved = await ctx.ui.confirm(prompt.title, prompt.message, { signal: ctx.signal }) === true;
+  } catch {
+    approved = false;
+  }
+  if (ctx.signal?.aborted) approved = false;
+
+  if (approved) {
+    turnSafety.recordBoundedApproval({ toolName, target, actionKind, degradedFromFailure });
+    return undefined;
+  }
+
+  const deniedReason = safetyI18n.t("confirmDeniedReason", { toolName });
+  markConfirmAuditRejected(audit, deniedReason, degradedFromFailure);
+  notify(ctx, deniedReason, "error");
+  appendSupervisorFallbackAudit(pi, toolName, { fileEditReview: audit });
+  return { block: true, reason: deniedReason };
+}
+
 export default function piSupervisorExtension(pi: ExtensionAPI) {
   // 提示画成会话区里的带底色消息块；渲染器在本包这个模块实例里注册一次。
   installNoticeRenderer(pi);
   const pendingCalls = new Map<string, PendingFileReviewCall>();
+  const turnSafety = new TurnSafetyState();
   const disposeToolDisplayMiddleware = registerSupervisorToolDisplayMiddleware();
   registerSupervisorFallbackRenderer(pi);
+  pi.on("before_agent_start", (event) => {
+    turnSafety.beginTurn(event.prompt);
+  });
+  pi.on("input", (event) => {
+    turnSafety.appendInput(event.text, event.streamingBehavior);
+  });
+  pi.on("session_start", () => {
+    pendingCalls.clear();
+    turnSafety.reset();
+  });
   pi.on("tool_call", async (event, ctx) => {
     const context: FileReviewExecutionContext = {
       event,
@@ -1135,7 +1497,7 @@ export default function piSupervisorExtension(pi: ExtensionAPI) {
       signal: ctx.signal,
       ctx,
     };
-    const pending = await prepareFileReviewCall(context);
+    const pending = await prepareFileReviewCall(context, turnSafety);
     pendingCalls.set(event.toolCallId, pending);
     if (pending.beforeAudit?.status === REJECTED_STATUS) {
       const diagnostic = createReviewRejectionDiagnostic(pending.beforeAudit);
@@ -1144,9 +1506,38 @@ export default function piSupervisorExtension(pi: ExtensionAPI) {
       appendSupervisorFallbackAudit(pi, event.toolName, { fileEditReview: pending.beforeAudit });
       return { block: true, reason: diagnostic ?? i18n.t("beforeReviewRejectedFallback", { toolName: event.toolName }) };
     }
+    if (pending.beforeAudit?.status === CONFIRM_STATUS) {
+      const blocked = await requestToolConfirmation({
+        pi,
+        toolCallId: event.toolCallId,
+        toolName: event.toolName,
+        ctx,
+        pending,
+        turnSafety,
+      });
+      if (blocked) {
+        pendingCalls.delete(event.toolCallId);
+        return blocked;
+      }
+    }
   });
   pi.on("tool_result", async (event: ToolResultEvent, ctx) => {
     const pending = pendingCalls.get(event.toolCallId);
+    if (typeof event.toolName === "string" && typeof ctx?.cwd === "string") {
+      const params = pending?.params ?? getRecord(event.input);
+      const safety = pending?.safety ?? classifyToolActionSafety({
+        toolName: event.toolName,
+        params,
+        cwd: ctx.cwd,
+      });
+      if (!event.isError && (event.toolName === EDIT_TOOL || event.toolName === WRITE_TOOL)) {
+        const writtenPath = getPath(params);
+        if (writtenPath) turnSafety.recordWorkspaceWrite(writtenPath, ctx.cwd);
+      }
+      if (safety.isExternalRead) {
+        turnSafety.recordExternalRead(safety.concreteTarget ?? event.toolName);
+      }
+    }
     if (!pending) return;
     pendingCalls.delete(event.toolCallId);
     const result = await processFileReviewResult(
@@ -1169,12 +1560,19 @@ export default function piSupervisorExtension(pi: ExtensionAPI) {
       appendSupervisorFallbackAudit(pi, event.toolName, result.details);
     }
     return {
-      content: result.content as ToolResultEvent["content"],
+      ...(result.content === event.content ? {} : { content: result.content as ToolResultEvent["content"] }),
       details: result.details,
       isError: result.isError,
     };
   });
-  pi.on("agent_end", () => pendingCalls.clear());
-  pi.on("session_shutdown", () => disposeToolDisplayMiddleware());
+  pi.on("agent_end", () => {
+    pendingCalls.clear();
+    turnSafety.reset();
+  });
+  pi.on("session_shutdown", () => {
+    pendingCalls.clear();
+    turnSafety.reset();
+    disposeToolDisplayMiddleware();
+  });
   registerReviewConfigCommand(pi);
 }

@@ -502,5 +502,53 @@
   "panelDescOpenAiDecisionsApiKeyEnv": {
     "zh-CN": "只填环境变量名，不填密钥内容；默认 OPENAI_API_KEY。",
     "en-US": "Environment variable name only, never the key; default OPENAI_API_KEY."
+  },
+  "panelLabelVerdictAction": {
+    "zh-CN": "命中动作",
+    "en-US": "Action on hit"
+  },
+  "panelDescVerdictAction": {
+    "zh-CN": "执行前规则命中时的默认处置：直接拦截并打回模型，或挂起请当前发起人本人确认。",
+    "en-US": "Default before-review action on hit: block the call for the model to revise, or pause for requester confirmation."
+  },
+  "panelVerdictBlock": {
+    "zh-CN": "直接拦截",
+    "en-US": "Block"
+  },
+  "panelVerdictConfirm": {
+    "zh-CN": "本人确认",
+    "en-US": "Confirm"
+  },
+  "panelLabelFailurePolicy": {
+    "zh-CN": "异常兜底策略",
+    "en-US": "Failure policy"
+  },
+  "panelDescFailurePolicy": {
+    "zh-CN": "执行前审查超时、报错、缺凭据或规则加载失败时的兜底方式：故障放行、转本人确认或故障拦截。",
+    "en-US": "Fallback when a before review times out, errors, lacks credentials, or fails to load rules: fail-open, confirm, or block."
+  },
+  "panelFailureFailOpen": {
+    "zh-CN": "故障放行",
+    "en-US": "Fail-open"
+  },
+  "panelFailureConfirm": {
+    "zh-CN": "转本人确认",
+    "en-US": "Confirm on failure"
+  },
+  "panelFailureBlock": {
+    "zh-CN": "故障拦截",
+    "en-US": "Block on failure"
+  },
+  "panelLabelEnforceTaintConfirm": {
+    "zh-CN": "外部读取后强制确认外部写",
+    "en-US": "Confirm outbound writes after external reads"
+  },
+  "panelDescEnforceTaintConfirm": {
+    "zh-CN": "开启后，只要本轮读过外部不可信内容，即使审查通过，外部写入或外发动作也强制升级为本人确认。",
+    "en-US": "When on, after external untrusted content is read in this turn, outbound writes are upgraded to requester confirmation even if the review passes."
+  },
+  "confirmedSummary": {
+    "zh-CN": "{count} 条规则需要本人确认：{details}",
+    "en-US": "{count} rule judgments require requester confirmation: {details}"
   }
 }

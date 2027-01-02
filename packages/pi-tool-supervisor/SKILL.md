@@ -7,7 +7,7 @@ description: "配置与排查 pi-tool-supervisor 的 before/after 工具审查�
 
 ## 诊断
 
-定位实际 Pi agent 目录下的 `extensions/pi-tool-supervisor/config.json`；仅当新路径不存在时读取旧 `extensions/pi-file-edit-review/config.json`。确认顶层 `enabled`、`timeoutSeconds`、`maxFileContextChars`、`maxRuleLines`、`typesafe`（可选，含 `apiKey` / `endpoint`，未配置时回退到同名环境变量）、`reviewers`。
+定位实际 Pi agent 目录下的 `extensions/pi-tool-supervisor/config.json`（若设置了 `BRIDGE_PI_EXTENSION_CONFIG_DIR` 环境变量则优先读取 `<dir>/pi-tool-supervisor/config.json`）；仅当新路径不存在时读取旧 `extensions/pi-file-edit-review/config.json`。确认顶层 `enabled`、`timeoutSeconds`、`maxFileContextChars`、`maxRuleLines`、`typesafe`（可选，含 `apiKey` / `endpoint`，未配置时回退到同名环境变量）、`reviewers`。
 
 每个 reviewer 必须有 `provider/model`（`model` 引擎）或 `typesafeModel`（`typesafe` 引擎）或 `cloudflareModel`（`cloudflare` 引擎，支持默认值），以及唯一的 `rulesFile|rulesFiles`，并检查：
 
@@ -16,6 +16,9 @@ description: "配置与排查 pi-tool-supervisor 的 before/after 工具审查�
 - `typesafeModel`：仅 `typesafe` 引擎使用，默认 `jev-latest`；`typesafe` reviewer 写 `model` 会被忽略并告警；
 - `tools`：精确工具名数组，`["*"]` 匹配全部内建和自定义工具；省略时为 `edit/write`；
 - `trigger`：`before|after`，省略时为 `after`；
+- `verdictAction`：仅 `before` 生效，`block`（默认，命中直接打回模型修正）或 `confirm`（挂起调 `ctx.ui.confirm` 由当前发起人本人确认；无 UI、拒绝或中止一律拦截）；条款正文开头也可用 `[confirm]` / `[block]` 逐条覆盖 reviewer 默认值；
+- `failurePolicy`：仅 `before` 生效，`fail-open`（默认，兼容旧行为）、`confirm`（超时/异常/缺凭据/缺答案时降级为本人确认且不写入免弹缓存；无 UI 则拦截）或 `block`（异常直接拦截）；
+- `enforceTaintConfirm`：布尔开关（默认 `false`），仅 `before` 生效；开启后当轮一旦读过外部不可信内容（工作区外文件、附件、外部网页、跨群上下文或外部拉取），后续任何走出工作区盒子的写操作或外发动作即使模型通过也强制升级为 `confirm`；
 - `condition`：可选本地 TypeScript/ESM 模块路径。模块默认导出函数，收到原生 tool event、`ExtensionContext` 和 `ToolConditionHelpers`；返回 `false` 时跳过 reviewer；
 - reviewer `enabled`；
 - 规则 frontmatter 的 `enabled`、`filePatterns`、`complexity`、`consumers`；`typesafe` / `cloudflare` 引擎另外读可选的 `threshold`（默认 `0.85`）。
@@ -56,7 +59,10 @@ Cloudflare setup stores environment variable names, never tokens. The trusted la
 
 优先使用 `/config:tool-supervisor`；`/pi-tool-supervisor` 是兼容别名。只修改目标 reviewer 和规则：
 
-- `before` 审查工具输入；明确拒绝会阻断原生工具，模型、TypeSafe 或 Cloudflare 失败、跳过则 fail-open，但错误只保留在审计详情中，不注入 Agent 的 tool result；condition 模块加载或执行失败则阻断 before 调用；
+- `before` 审查工具输入：
+  - 匹配 `bash` 的启用 `before` 审查器在调模型前会先执行静态 + `unbash` AST 明文透明度预检：命中 `base64`/`xxd`/`openssl` 解码执行、`eval`、内联动态 `exec`/`eval`/`Function`、转义/动态命令头、工作区软链越界或二进制脚本时，零弹窗、零模型请求直接打回要求改写清晰明文脚本；
+  - 审查时自动注入当轮剥离宿主方括号上下文块与 `<forwarded_messages>` 后的用户本人原话、当轮外部读取污点标记及工作区被引用脚本明文正文（标明是否当轮新写）；
+  - 明确拒绝直接阻断；`confirm` 第三态通过 `ctx.ui.confirm` 挂起等待当前发起人确认（`rpc` 模式在 `title` 加 `BRIDGE_PI_TOOL_CONFIRM_V1:<JSON>` 前缀，`tui` 模式使用纯文本标题），允许后仅在「同轮次 + 同工具 + 同非空具体目标 + 常规增改 + 非故障降级」下免重复弹窗；故障按 `failurePolicy` 走 `fail-open` / `confirm` / `block`；condition 模块加载或执行失败阻断 before 调用；
 - `after` 审查工具结果；拒绝只诊断、不回滚，原工具失败时跳过 after；
 - `edit/write` 使用真实文件前后快照、带真实行号的 diff 和修改后文件上下文；超出 `maxFileContextChars` 时只保留首次与末次变更附近的有界片段并明确标记；其他工具使用有界序列化的 input/result；
 - `typesafe` / `cloudflare` 引擎的 finding 文案就是条款原文（超长时截断），不是模型生成；行号来自第二次 Choice 请求，只有 `after` 且拿得到修改后文件时才有；
